@@ -30,6 +30,10 @@
     wipe: false,
     pending: null,
     kakao: null,             /* {parsed, items, skipped} 카뱅 내역 미리보기 */
+    kakaoFrom: 'monthly',    /* 어느 탭에서 열었는지 */
+    ocrBusy: false,
+    ocrUrls: [],
+    ocrLib: null,
     loaded: false,
     admin: false,
     email: ''
@@ -514,6 +518,7 @@
       var kin = kpanel.querySelectorAll('input, select, textarea, button');
       for (var q = 0; q < kin.length; q++) kin[q].disabled = !admin;
     }
+    if ($('kakaoBarExp')) $('kakaoBarExp').hidden = !admin;
 
     $('setLockNote').hidden = admin;
     $('refToday').hidden = !admin;
@@ -904,15 +909,17 @@
   function kakaoOpts() {
     return {
       year: S.year, fee: S.fee, unit: S.unit, startMonth: S.startMonth,
-      members: S.members, payments: S.payments, today: refIso()
+      members: S.members, payments: S.payments, expenses: S.expenses, today: refIso()
     };
   }
 
-  function openKakao() {
+  function openKakao(from) {
     if (!isAdmin()) { toast('카뱅 내역 불러오기는 관리자만 할 수 있어요'); return; }
+    S.kakaoFrom = from === 'expenses' ? 'expenses' : 'monthly';
     $('kakaoPanel').hidden = false;
     $('kakaoPanel').scrollIntoView({ behavior: 'smooth', block: 'start' });
-    if (!S.kakao) setTimeout(function () { $('kakaoText').focus(); }, 120);
+    if (S.kakao) renderKakao();
+    if (!S.kakao && !S.ocrBusy) setTimeout(function () { $('kakaoText').focus(); }, 120);
   }
 
   function closeKakao() {
@@ -923,27 +930,222 @@
     S.kakao = null;
     $('kakaoText').value = '';
     $('kakaoFile').value = '';
+    $('kakaoImg').value = '';
     $('kakaoPreview').hidden = true;
     $('kakaoList').innerHTML = '';
     $('kakaoSum').textContent = '';
-    $('kakaoHint').textContent = '카카오뱅크 앱의 거래내역을 복사해 붙여넣거나, 내려받은 CSV·TSV 파일을 열어 주세요. 날짜·금액·입금자만 있으면 됩니다.';
-    $('kakaoState').textContent = '붙여넣기 또는 파일';
+    $('kakaoHint').textContent = '카카오뱅크 앱 거래내역 화면을 캡처해 사진으로 올리거나, 내역을 복사해 붙여넣거나, 내려받은 CSV·TSV 파일을 열어 주세요. 입금은 회원 회비로, 출금은 지출로 잡아 드려요.';
+    $('kakaoState').textContent = '사진 · 붙여넣기 · 파일';
+    clearOcrUI();
+  }
+
+  /* ---------------- 카뱅 캡처 사진 읽기 (OCR) ---------------- */
+
+  var OCR_LIBS = [
+    'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js',
+    'https://unpkg.com/tesseract.js@5.1.1/dist/tesseract.min.js'
+  ];
+  var OCR_STATUS_KO = {
+    'loading tesseract core': '인식 도구 준비 중',
+    'initializing tesseract': '인식 도구 준비 중',
+    'loading language traineddata': '한국어 글자 읽기 준비 중',
+    'initializing api': '인식 준비 중',
+    'recognizing text': '글자 읽는 중'
+  };
+
+  function ocrLib() {
+    if (window.MoimOcr && window.MoimOcr.createWorker) return Promise.resolve(window.MoimOcr);
+    if (window.Tesseract) return Promise.resolve(window.Tesseract);
+    if (S.ocrLib) return S.ocrLib;
+    S.ocrLib = new Promise(function (resolve, reject) {
+      var i = 0;
+      function next() {
+        if (i >= OCR_LIBS.length) { S.ocrLib = null; reject(new Error('ocr-lib')); return; }
+        var s = document.createElement('script');
+        s.src = OCR_LIBS[i++];
+        s.async = true;
+        s.onload = function () { if (window.Tesseract) resolve(window.Tesseract); else next(); };
+        s.onerror = function () { if (s.parentNode) s.parentNode.removeChild(s); next(); };
+        document.head.appendChild(s);
+      }
+      next();
+    });
+    return S.ocrLib;
+  }
+
+  function setOcrProgress(pct, text) {
+    var box = $('ocrProg');
+    if (!box) return;
+    box.hidden = !(pct > 0 || text);
+    if ($('ocrBar')) $('ocrBar').style.width = Math.max(0, Math.min(100, pct || 0)) + '%';
+    if ($('ocrProgText')) $('ocrProgText').textContent = text || '';
+  }
+
+  function clearOcrUI() {
+    (S.ocrUrls || []).forEach(function (u) { try { URL.revokeObjectURL(u); } catch (e) {} });
+    S.ocrUrls = [];
+    if ($('ocrThumbs')) { $('ocrThumbs').innerHTML = ''; $('ocrThumbs').hidden = true; }
+    setOcrProgress(0, '');
+    $('ocrProg').hidden = true;
+    if ($('ocrState')) $('ocrState').textContent = '입금·지출 화면을 사진으로 찍어 올리면 글자를 읽어요 (여러 장 가능)';
+  }
+
+  function showThumbs(files) {
+    clearOcrUI();
+    var box = $('ocrThumbs');
+    if (!box) return;
+    for (var i = 0; i < files.length && i < 8; i++) {
+      var url = URL.createObjectURL(files[i]);
+      S.ocrUrls.push(url);
+      var im = document.createElement('img');
+      im.src = url;
+      im.alt = '올린 사진 ' + (i + 1);
+      box.appendChild(im);
+    }
+    box.hidden = !files.length;
+  }
+
+  /* 폰 사진은 커서, 너무 큰 그림은 긴 변 2000px 로 줄여 읽는다 */
+  function shrinkImage(src) {
+    return new Promise(function (resolve) {
+      var img = new Image();
+      img.onerror = function () { resolve(src); };
+      img.onload = function () {
+        var max = 2000;
+        var w = img.naturalWidth || img.width, h = img.naturalHeight || img.height;
+        if (!w || !h || (w <= max && h <= max)) { resolve(src); return; }
+        var k = Math.min(max / w, max / h);
+        var cv = document.createElement('canvas');
+        cv.width = Math.round(w * k);
+        cv.height = Math.round(h * k);
+        var g = cv.getContext('2d');
+        if (g) {
+          g.imageSmoothingEnabled = true;
+          if ('imageSmoothingQuality' in g) g.imageSmoothingQuality = 'high';
+          g.drawImage(img, 0, 0, cv.width, cv.height);
+        }
+        try { resolve(cv.toDataURL('image/png')); } catch (e) { resolve(src); }
+      };
+      img.src = src;
+    });
+  }
+
+  function readImage(file) {
+    return new Promise(function (resolve, reject) {
+      var fr = new FileReader();
+      fr.onerror = function () { reject(new Error('file')); };
+      fr.onload = function () { shrinkImage(String(fr.result || '')).then(resolve); };
+      fr.readAsDataURL(file);
+    });
+  }
+
+  function ocrImages(fileList) {
+    if (!isAdmin()) { toast('카뱅 내역 불러오기는 관리자만 할 수 있어요'); return; }
+    if (S.ocrBusy) { toast('지금 사진을 읽는 중이에요 — 잠시만 기다려 주세요'); return; }
+    var files = [];
+    for (var i = 0; i < (fileList || []).length; i++) {
+      var f = fileList[i];
+      if (!f) continue;
+      if (f.type && f.type.indexOf('image/') !== 0) continue;
+      files.push(f);
+    }
+    if (!files.length) { toast('캡처 사진(이미지) 파일을 골라 주세요'); return; }
+
+    S.ocrBusy = true;
+    var total = files.length, done = 0, pieces = [];
+    var worker = null;
+    var t0 = Date.now();
+    showThumbs(files);
+    $('kakaoPanel').hidden = false;
+    $('ocrState').textContent = '사진 ' + total + '장을 읽을 준비 중…';
+    setOcrProgress(2, '0/' + total + '장');
+
+    ocrLib().then(function (T) {
+      return T.createWorker('kor+eng', 1, {
+        logger: function (m) {
+          if (!m || !m.status) return;
+          if (m.status === 'recognizing text') {
+            var pct = Math.round(((done + (m.progress || 0)) / total) * 100);
+            setOcrProgress(pct, (done + 1) + '/' + total + '장 읽는 중 · ' + pct + '%');
+          } else {
+            $('ocrState').textContent = (OCR_STATUS_KO[m.status] || m.status) +
+              ' (' + Math.min(done + 1, total) + '/' + total + '장)';
+          }
+        }
+      });
+    }).then(function (w) {
+      worker = w;
+      var chain = Promise.resolve();
+      files.forEach(function (file) {
+        chain = chain.then(function () {
+          return readImage(file).then(function (src) {
+            return worker.recognize(src).then(function (r) {
+              var text = (r && r.data && r.data.text) || '';
+              if (text && text.trim()) pieces.push(text.trim());
+              done++;
+              var pct = Math.round((done / total) * 100);
+              setOcrProgress(pct, done + '/' + total + '장 읽음 · ' + pct + '%');
+            });
+          });
+        });
+      });
+      return chain;
+    }).then(function () {
+      if (worker && worker.terminate) worker.terminate();
+      var ocrText = pieces.join('\n');
+      var prev = $('kakaoText').value.trim();
+      var merged = prev ? (prev + '\n' + ocrText) : ocrText;
+      $('kakaoText').value = merged;
+      var secs = Math.round((Date.now() - t0) / 1000);
+      setOcrProgress(100, '완료 · ' + (secs >= 1 ? secs + '초' : ''));
+      if (ocrText) {
+        $('ocrState').textContent = total + '장 읽었어요 · 틀린 글자는 아래에서 고쳐 다시 분석할 수 있어요';
+        kakaoAnalyze(merged, 'utf-8');
+        toast(total + '장 사진에서 글자를 읽었어요');
+      } else {
+        $('ocrState').textContent = '사진에서 글자를 찾지 못했어요 — 화면이 잘 보이는 사진으로 다시 올려 주세요';
+        toast('사진에서 글자를 찾지 못했어요');
+      }
+    }).catch(function (err) {
+      if (worker && worker.terminate) worker.terminate();
+      setOcrProgress(0, '');
+      $('ocrProg').hidden = true;
+      $('ocrState').textContent = '사진을 읽지 못했어요 — 인터넷을 확인하거나 아래에 내역을 붙여넣어 주세요';
+      $('kakaoHint').textContent = (err && err.message === 'ocr-lib')
+        ? '사진 인식 도구(OCR)를 불러오지 못했어요. 인터넷에 연결되어 있는지 확인하고 다시 시도하거나, 카뱅 앱에서 내역을 복사해 붙여넣어 주세요. 사진 없이도 붙여넣기·CSV 는 그대로 됩니다.'
+        : '사진을 읽는 중 문제가 생겼어요. 다시 시도하거나 내역을 붙여넣어 주세요.';
+      toast(err && err.message === 'ocr-lib' ? '사진 인식 도구를 불러오지 못했어요 (인터넷 확인)' : '사진을 읽지 못했어요');
+    }).then(function () {
+      S.ocrBusy = false;
+      $('kakaoImg').value = '';
+    });
   }
 
   function kakaoAnalyze(text, encoding) {
     if (!isAdmin()) { toast('카뱅 내역 불러오기는 관리자만 할 수 있어요'); return; }
     var raw = (text === undefined || text === null) ? $('kakaoText').value : String(text);
-    if (!raw.trim()) { toast('거래내역을 붙여넣거나 파일을 골라 주세요'); return; }
-    var parsed = C.parseKakaoText(raw, { year: S.year, encoding: encoding || 'utf-8' });
+    if (!raw.trim()) { toast('거래내역을 붙여넣거나 사진을 올려 주세요'); return; }
+    var parsed = C.parseKakaoAuto(raw, { year: S.year, encoding: encoding || 'utf-8' });
     var plan = C.kakaoPlan(parsed, kakaoOpts());
     S.kakao = { parsed: parsed, items: plan.items, skipped: plan.skipped };
     var sum = C.kakaoSummary(plan.items);
     $('kakaoHint').textContent = C.kakaoRawMessage(parsed, plan) +
-      (sum.payCount || sum.expCount ? '' : ' 날짜와 금액이 함께 있는 줄을 붙여넣어 주세요.');
-    $('kakaoState').textContent = (parsed.format === 'line' ? '붙여넣은 글' : parsed.format.toUpperCase()) +
+      (sum.payCount || sum.expCount ? '' : ' 날짜와 금액이 함께 있는 줄을 붙여넣거나, 거래내역 화면을 캡처해 올려 주세요.');
+    $('kakaoState').textContent = (parsed.format === 'line' ? '붙여넣은 글'
+      : parsed.format === 'ocr' ? '사진에서 읽은 글'
+      : parsed.format.toUpperCase()) +
       ' · ' + (parsed.encoding === 'euc-kr' ? 'EUC-KR' : 'UTF-8');
     $('kakaoPreview').hidden = !(plan.items.length);
     renderKakao();
+
+    /* 지출 탭에서 열었으면 출금 목록으로 안내한다 */
+    if (S.kakaoFrom === 'expenses') {
+      var target = $('kakaoExpGroup') || $('kakaoPreview');
+      if (target && !target.hidden) {
+        setTimeout(function () { target.scrollIntoView({ behavior: 'smooth', block: 'start' }); }, 60);
+      }
+      if (sum.expCount) toast('출금 ' + sum.expCount + '건을 지출로 잡아 뒀어요 — 확인하고 반영해 주세요');
+    }
   }
 
   function kakaoFile(file) {
@@ -1008,12 +1210,16 @@
   }
 
   function kakaoExpRow(it) {
+    var flags = [];
+    if (it.duplicate) flags.push('<span class="chip s-late">이미 기록 있음</span>');
+    else if (it.sameBatch) flags.push('<span class="chip s-late">같은 내역 두 번</span>');
     return '<div class="krow' + (it.checked ? '' : ' off') + '" data-k="' + it.k + '">' +
       '<label class="kc"><input type="checkbox" data-kakao="check" data-k="' + it.k + '" aria-label="반영 선택"' + (it.checked ? ' checked' : '') + '></label>' +
       '<div class="km">' +
         '<div class="k1"><span class="kname">' + esc(it.desc || '카뱅 출금') + '</span>' +
         '<span class="kamt out">−' + money(it.amount) + '</span></div>' +
         '<div class="k2">' + shortDate(it.date) + ' · 지출로 등록 · ' + esc(it.method || '계좌이체') + '</div>' +
+        (flags.length ? '<div class="kf2">' + flags.join(' ') + '</div>' : '') +
       '</div></div>';
   }
 
@@ -1024,6 +1230,7 @@
     if (sum.payCount) parts.push('입금 ' + sum.payCount + '건 ' + money(sum.paySum) + '원');
     if (sum.expCount) parts.push('출금 ' + sum.expCount + '건 ' + money(sum.expSum) + '원');
     if (sum.duplicates) parts.push('이미 기록 있음 ' + sum.duplicates + '건');
+    if (sum.expDuplicates) parts.push('지출 중복 ' + sum.expDuplicates + '건');
     if (sum.unmatched) parts.push('이름 미매칭 ' + sum.unmatched + '건');
     $('kakaoSum').innerHTML = parts.join(' · ');
   }
@@ -1039,9 +1246,13 @@
     S.kakao.items.forEach(function (it) {
       if (it.kind === 'payment') pay.push(kakaoPayRow(it)); else exp.push(kakaoExpRow(it));
     });
-    var html = '';
-    if (pay.length) html += '<div class="kakao-sh">입금 → 회비 납부</div>' + pay.join('');
-    if (exp.length) html += '<div class="kakao-sh">출금 → 지출</div>' + exp.join('');
+    var payHtml = pay.length ? '<div class="kakao-sh">입금 → 회비 납부</div>' + pay.join('') : '';
+    var expHtml = exp.length
+      ? '<div class="kakao-sh' + (S.kakaoFrom === 'expenses' && pay.length ? ' kakao-sh-exp' : '') + '"' +
+        (S.kakaoFrom === 'expenses' ? ' id="kakaoExpGroup"' : '') + '>출금 → 지출' +
+        (S.kakaoFrom === 'expenses' ? ' · 지출 탭에서 열어 출금을 먼저 보여 드려요' : '') + '</div>' + exp.join('')
+      : '';
+    var html = (S.kakaoFrom === 'expenses' && expHtml) ? (expHtml + payHtml) : (payHtml + expHtml);
     if (!html) html = '<div class="empty">반영할 거래가 없어요.</div>';
     $('kakaoList').innerHTML = html;
     $('kakaoPreview').hidden = false;
@@ -1235,7 +1446,7 @@
         refreshAll(false).then(function () { toast('새로 고쳤어요'); }).catch(function () {});
         break;
       case 'refToday': refToToday(); break;
-      case 'kakaoOpen': openKakao(); break;
+      case 'kakaoOpen': openKakao(el.dataset.from); break;
       case 'kakaoClose': closeKakao(); break;
       case 'kakaoParse': kakaoAnalyze(); break;
       case 'kakaoClear': clearKakao(); break;
@@ -1285,6 +1496,10 @@
     $('btnExpCancel').addEventListener('click', function (e) { e.preventDefault(); cancelEditExp(); });
     $('fileImp').addEventListener('change', function (e) { handleFile(e.target.files && e.target.files[0]); });
     $('kakaoFile').addEventListener('change', function (e) { kakaoFile(e.target.files && e.target.files[0]); });
+    $('kakaoImg').addEventListener('change', function (e) {
+      var files = e.target.files;
+      if (files && files.length) ocrImages(files);
+    });
     $('kakaoList').addEventListener('change', function (e) { kakaoChange(e.target); });
 
     $('loginForm').addEventListener('submit', doLogin);

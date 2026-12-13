@@ -4,15 +4,15 @@
    장부 데이터는 항상 Supabase 에서 새로 받아 온다.
    index.html · config.js 는 네트워크 우선이라 수정하면 바로 반영된다.
    ============================================================ */
-var CACHE = 'moim-dues-v2';
+var CACHE = 'moim-dues-v3';
 var ASSETS = [
   './',
   './index.html',
-  './styles.css',
+  './styles.css?v=3',
   './config.js',
-  './core.js',
-  './store.js',
-  './app.js',
+  './core.js?v=3',
+  './store.js?v=3',
+  './app.js?v=3',
   './manifest.json',
   './icons/icon-192.png',
   './icons/icon-512.png',
@@ -43,7 +43,9 @@ self.addEventListener('fetch', function (e) {
 
   var url;
   try { url = new URL(req.url); } catch (err) { return; }
-  if (url.origin !== self.location.origin) return;   /* Supabase 요청은 손대지 않음 */
+  /* 다른 곳(Supabase · OCR 라이브러리 CDN) 요청은 서비스 워커가 손대지 않고
+     브라우저가 그대로 보내게 둔다. 캐시에 막혀 사진 인식이 실패하지 않도록. */
+  if (url.origin !== self.location.origin) return;
 
   var fresh = req.mode === 'navigate' || /(index\.html|config\.js|sw\.js|manifest\.json)$/.test(url.pathname);
 

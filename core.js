@@ -834,6 +834,16 @@
     return item;
   }
 
+  /* 이미 장부에 있는 같은 날짜·같은 금액 지출인가 */
+  function kakaoExpenseDupe(date, amount, list) {
+    var amt = Math.round(num(amount, 0));
+    for (var i = 0; i < (list || []).length; i++) {
+      var x = list[i] || {};
+      if (x.date === date && Math.round(num(x.amount, 0)) === amt) return true;
+    }
+    return false;
+  }
+
   /* 파싱 결과 → 화면 미리보기 · 반영 후보 목록 */
   function kakaoPlan(parsed, opts) {
     opts = opts || {};
@@ -843,6 +853,7 @@
     var todayIso = today.y + '-' + pad2(today.m) + '-' + pad2(today.d);
     var items = [], skipped = [];
     var seen = {};
+    var seenExp = {};
 
     for (var n = 0; n < rows.length; n++) {
       var r = rows[n];
@@ -856,11 +867,16 @@
       var dir = r.dir || '';
 
       if (dir === 'out') {
-        items.push({
-          kind: 'expense', k: items.length, checked: false, date: dateIso,
+        var ekey = dateIso + '|' + amount;
+        var edup = kakaoExpenseDupe(dateIso, amount, opts.expenses);
+        var srcMemo = (parsed && parsed.format === 'ocr') ? '카뱅 캐프' : '카뱅 내역';
+        var item = {
+          kind: 'expense', k: items.length, checked: !edup && !seenExp[ekey], date: dateIso,
           desc: r.desc || '카뱅 출금', amount: amount, method: '계좌이체',
-          memo: '카뱅 내역', raw: r.raw
-        });
+          memo: srcMemo, raw: r.raw, duplicate: edup, sameBatch: !!seenExp[ekey]
+        };
+        seenExp[ekey] = true;
+        items.push(item);
         continue;
       }
 
@@ -903,7 +919,7 @@
   function kakaoSummary(items) {
     var out = {
       payCount: 0, paySum: 0, exact: 0, manual: 0,
-      expCount: 0, expSum: 0, selected: 0, unmatched: 0, duplicates: 0, beforeStart: 0
+      expCount: 0, expSum: 0, selected: 0, unmatched: 0, duplicates: 0, expDuplicates: 0, beforeStart: 0
     };
     (items || []).forEach(function (it) {
       if (it.kind === 'payment') {
@@ -916,6 +932,7 @@
       } else {
         out.expCount++;
         out.expSum += Math.round(num(it.amount, 0));
+        if (it.duplicate || it.sameBatch) out.expDuplicates = (out.expDuplicates || 0) + 1;
       }
       if (it.checked) out.selected++;
     });
@@ -933,12 +950,266 @@
     return msg;
   }
 
+  /* ============================================================
+     카카오뱅크 앱 캡처 사진 OCR 글자 → 거래 목록
+
+     앱 화면을 사진으로 찍어 Tesseract.js(kor+eng) 로 읽으면
+     붙여넣은 글과 모양이 다르다.
+       · 날짜 머리글이 따로 한 줄 (12월 14일 월요일 / 2026.12.14)
+       · 거래 한 줄: 이름 … +20,000원, 그 아래 줄에 14:23 · 입금
+       · 잔액, 계좌번호, 화면 제목 같은 거래가 아닌 줄이 섞인다
+       · 쉼표·마침표, O↔0, l↔1, 전각 숫자 같은 오인식이 섞인다
+     아래 함수가 그 모양을 읽어 날짜를 물려주고 입금·출금을 가른다.
+     ============================================================ */
+
+  /* 화면 제목·탭 이름처럼 거래가 아닌 줄 */
+  var OCR_NOISE = /^(거래내역|입출금내역|입출금|전체|조회|카카오뱅크|잔액|홈|이체|송금|자산|통장|메뉴|더보기|알림|설정|검색|필터|정렬|내역|적요|거래일시|거래일자|입금액|출금액|받는사람|보낸사람|계좌번호|확인|취소|닫기|목록|상세|기간|결과|최신순|과거순|입금|출금|월|일)$/;
+
+  /* OCR 글자 정리: 전각 숫자·기호, 보이지 않는 문자, 숫자 속 O/o·l/I 오인식 */
+  function normalizeOcrText(input) {
+    var t = String(input === null || input === undefined ? '' : input);
+    t = t.replace(/\r\n?/g, '\n');
+    t = t.replace(/[\uFF10-\uFF19]/g, function (c) { return String.fromCharCode(c.charCodeAt(0) - 0xFEE0); })
+      .replace(/[\uFF0B\u2795]/g, '+')
+      .replace(/[\uFF0D\u2212\u2013\u2014\uFF3C]/g, '-')
+      .replace(/[\uFF0C]/g, ',')
+      .replace(/[\uFF0E]/g, '.')
+      .replace(/[\u00A0\u2007\u2009\u202F\u3000]/g, ' ')
+      .replace(/[\u200B-\u200D\uFEFF]/g, '')
+      .replace(/[\uFFE6\u20A9]/g, '\uC6D0');   /* ￦ · ₩ → 원 */
+    /* 숫자로만 이루어진 토큰 안의 글자만 숫자로 되돌린다 (이름·낱말은 그대로)
+       예: 2O,OOO원 → 20,000원 · 1O,OOO → 10,000 · 4S,000 은 건드리지 않는다 */
+    t = t.split('\n').map(function (line) {
+      return line.split(/(\s+)/).map(function (tok) {
+        if (!/\d/.test(tok)) return tok;
+        var bare = tok.replace(/[()\uC6D0\s]/g, '');
+        if (!/^[+\-]?[0-9OoIlB.,]+$/.test(bare)) return tok;
+        return tok.replace(/[Oo]/g, '0').replace(/[IlB]/g, '1');
+      }).join('');
+    }).join('\n');
+    return t;
+  }
+
+  var OCR_IN_WORDS = /(입금|입급|임금|인금|업금|받음)/;
+  var OCR_OUT_WORDS = /(출금|출급|춘금|출금됨|보냄|송금|결제|자동이체|이체출금)/;
+
+  /* 한 줄에서 날짜 찾기: 2026.12.14 / 2026년 12월 14일 / 12월 14일 / 12.14 */
+  function ocrFindDate(t) {
+    var m = /(\d{4})\s*[.\-\/\uB144]\s*(\d{1,2})\s*[.\-\/\uC6D4]\s*(\d{1,2})\s*\uC77C?/.exec(t);
+    if (m) {
+      var y1 = +m[1], m1 = +m[2], d1 = +m[3];
+      if (m1 >= 1 && m1 <= 12 && d1 >= 1 && d1 <= daysInMonth(y1, m1)) {
+        return { y: y1, m: m1, d: d1, text: m[0] };
+      }
+    }
+    m = /(\d{1,2})\s*\uC6D4\s*(\d{1,2})\s*\uC77C/.exec(t);
+    if (m) {
+      var m2 = +m[1], d2 = +m[2];
+      if (m2 >= 1 && m2 <= 12 && d2 >= 1 && d2 <= 31) return { y: null, m: m2, d: d2, text: m[0] };
+    }
+    m = /(?:^|[^\d])(\d{1,2})\s*[.\-\/]\s*(\d{1,2})(?:[^\d:]|$)/.exec(t);
+    if (m) {
+      var m3 = +m[1], d3 = +m[2];
+      if (m3 >= 1 && m3 <= 12 && d3 >= 1 && d3 <= 31) return { y: null, m: m3, d: d3, text: m[0] };
+    }
+    return null;
+  }
+
+  /* 한 줄에서 날짜·시각·금액·입출금·내용 뽑기 (거래 줄이면 amount 가 채워진다) */
+  function ocrLineScan(raw) {
+    var out = { date: null, time: '', amount: null, dir: '', desc: '', junk: false, hasBalance: false, raw: raw };
+    var t = String(raw === null || raw === undefined ? '' : raw).trim();
+    if (!t) { out.junk = true; return out; }
+
+    /* 계좌번호(3333-12-3456789)와 조회 기간(2026.12.01 ~ 2026.12.31)은 거래가 아니다 */
+    if (/\d{2,6}\s*-\s*\d{1,3}\s*-\s*\d{3,8}/.test(t)) { out.junk = true; return out; }
+    if (/\d\s*[.\-\/]\s*\d{1,2}\s*[.\-\/]\s*\d{1,2}\s*[~\u2013\u2014-]\s*\d/.test(t)) { out.junk = true; return out; }
+
+    /* '잔액 …' 뒤는 잔액 표시라 금액 후보에서 뺀다 (예: 20,000원 잔액 340,000원) */
+    var bi = t.search(/\uC794\uC561/);
+    if (bi >= 0) { out.hasBalance = true; t = t.slice(0, bi); }
+
+    /* 요일 낱말은 날짜 판별을 방해하니 먼저 뺀다: 월요일 · (화) */
+    var body = t.replace(/\(\s*[\uC6D4\uD654\uC218\uBAA9\uAE08\uD1A0\uC77C]\s*\)/g, ' ')
+      .replace(/[\uC6D4\uD654\uC218\uBAA9\uAE08\uD1A0\uC77C]\s*\uC694\uC77C/g, ' ');
+
+    var date = ocrFindDate(body);
+    if (date) {
+      out.date = { y: date.y, m: date.m, d: date.d };
+      body = body.replace(date.text, ' ');
+    }
+
+    var rest = ' ' + body + ' ';
+
+    /* 시각: 14:23 · 14:23:10 · 14.23 (분까지 있을 때만) */
+    var tm = /(\d{1,2})\s*[:.]\s*(\d{2})(?!\d)/.exec(rest);
+    if (tm) {
+      var hh = +tm[1], mi = +tm[2];
+      if (hh <= 23 && mi <= 59) {
+        out.time = pad2(hh) + ':' + pad2(mi);
+        rest = rest.replace(tm[0], ' ');
+      }
+    } else {
+      /* 콜론을 놓친 시각: '1423 ·' 처럼 구분자와 붙어 있는 네 자리 */
+      var t4 = /(?:^|\s)([0-2]\d)([0-5]\d)(?=\s*[\u318D\u00B7|.\]]|\s*$)/.exec(rest);
+      if (t4) {
+        out.time = t4[1] + ':' + t4[2];
+        rest = rest.replace(t4[0], ' ');
+      }
+    }
+
+    /* 금액 후보: +20,000원 / -35,000 / 20,000원 / 35000원 / (35,000) / - 8,000 원 */
+    var re = /([+\-]?)\s*(\(?)(\d{1,3}(?:[.,]\d{3})+|\d{4,}|\d+(?=\s*\uC6D0))\s*(\uC6D0)?(\s*\))?/g;
+    var best = null, m;
+    while ((m = re.exec(rest)) !== null) {
+      var rawNum = m[3];
+      var val = Math.round(Number(rawNum.replace(/[.,]/g, '')));
+      if (!isFinite(val) || val <= 0) continue;
+      var hasWon = !!m[4];
+      var closeParen = !!m[5];
+      var grouped = /[.,]/.test(rawNum);
+      var sign = m[1] || (m[2] && closeParen ? '-' : '');
+      /* 원·부호·천 단위 쉼표가 없고 네 자리 미만이면 순번일 수 있으니 건너뛴다 */
+      if (!hasWon && !sign && !grouped && rawNum.length < 4) continue;
+      /* 연도(2026)처럼 보이는 네 자리 + 원 표시 없음 → 날짜가 남은 것으로 보고 건너뛴다 */
+      if (!hasWon && !sign && /^(19|20)\d{2}$/.test(rawNum) && !date) continue;
+      var cand = {
+        amount: val, sign: sign, hasWon: hasWon, index: m.index, len: m[0].length,
+        score: (hasWon ? 2 : 0) + (sign ? 3 : 0) + (grouped ? 1 : 0)
+      };
+      if (!best || cand.score > best.score) best = cand;
+    }
+
+    var desc = rest;
+    if (best) {
+      out.amount = best.amount;
+      if (best.sign === '-' || best.sign === '+') out.dir = best.sign === '-' ? 'out' : 'in';
+      desc = rest.slice(0, best.index) + ' ' + rest.slice(best.index + best.len);
+    }
+
+    if (!out.dir) {
+      if (OCR_IN_WORDS.test(t)) out.dir = 'in';
+      else if (OCR_OUT_WORDS.test(t)) out.dir = 'out';
+    }
+
+    desc = desc.replace(/[\u318D\u00B7|\uFF5C]/g, ' ')
+      .replace(/[\(\)\[\]<>{}'"`^*_=+~-]/g, ' ')
+      .replace(/\b(입금|입급|임금|인금|업금|받음|출금|출급|춘금|보냄|송금|결제|이체|자동이체|카카오뱅크|거래)\b/g, ' ')
+      .replace(/\s+/g, ' ').trim();
+    if (OCR_NOISE.test(desc.replace(/\s+/g, ''))) desc = '';
+    out.desc = desc;
+    return out;
+  }
+
+  /* OCR 글자(사진 한 장 이상) → 거래 목록 (날짜 머리글 아래 거래에 날짜를 물려준다) */
+  function parseKakaoOcr(input, opts) {
+    opts = opts || {};
+    var text = normalizeOcrText(input);
+    var res = { format: 'ocr', encoding: opts.encoding || 'utf-8', rows: [], notes: [], skipped: 0, header: null };
+    if (!text.trim()) { res.notes.push('\uC0AC\uC9C4\uC5D0\uC11C \uAE00\uC790\uB97C \uCC3E\uC9C0 \uBABB\uD588\uC5B4\uC694'); return res; }
+
+    var year = parseInt(opts.year, 10);
+    if (!isFinite(year) || year < 1900) year = (new Date()).getFullYear();
+
+    var lines = text.split('\n');
+    var curDate = null, pending = '', lastRow = null;
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i].trim();
+      if (!line) continue;
+      if (res.rows.length >= KAKAO_MAX) break;
+
+      var s = ocrLineScan(line);
+      if (s.junk) continue;
+
+      if (s.amount !== null && s.amount !== undefined) {
+        var d = s.date || curDate;
+        var rowDesc = s.desc || pending;
+        /* 부호·'원'도 없고 이름도 없이 숫자만 남은 줄은 시각·목록이 깨진 쓰레기 줄 */
+        if (!s.dir && !s.hasWon && !/[\uAC00-\uD7A3a-zA-Z]/.test(rowDesc)) {
+          res.skipped++;
+          pending = '';
+          continue;
+        }
+        var row = {
+          k: res.rows.length, raw: line,
+          date: d ? isoOfDate(d, year) : '', time: s.time, desc: rowDesc,
+          amount: s.amount, dir: s.dir, hasDate: !!d, inheritedDate: !!(d && !s.date),
+          hasBalance: s.hasBalance
+        };
+        res.rows.push(row);
+        lastRow = row;
+        pending = '';
+        continue;
+      }
+
+      if (s.date) { curDate = s.date; pending = ''; lastRow = null; continue; }
+
+      if (s.time) {
+        if (lastRow) {
+          if (!lastRow.time) lastRow.time = s.time;
+          if (!lastRow.dir && s.dir) lastRow.dir = s.dir;
+        }
+        continue;
+      }
+
+      if (!s.desc) continue;
+      /* 이름만 있는 줄: 바로 위에 금액만 있던 거래의 이름으로 붙는다 */
+      if (lastRow && !lastRow.desc) { lastRow.desc = s.desc; lastRow = null; continue; }
+      pending = s.desc;
+    }
+
+    if (!res.rows.length) {
+      res.notes.push('\uAC70\uB798 \uB0B4\uC5ED\uC744 \uCC3E\uC9C0 \uBABB\uD588\uC5B4\uC694. \uAE08\uC561\uC774 \uC798 \uBCF4\uC774\uB294 \uC0AC\uC9C4\uC774\uAC70\uB098 \uAE00\uC790\uB97C \uC9C1\uC811 \uACE0\uCCD0 \uC8FC\uC138\uC694.');
+    }
+    return res;
+  }
+
+  /* 이 글이 사진에서 뽑은 글자인가 (날짜만 있는 머리글 줄이 있으면 그렇다) */
+  function kakaoLooksOcr(input) {
+    var text = normalizeOcrText(input);
+    if (!text.trim()) return false;
+    var lines = text.split('\n');
+    for (var i = 0; i < lines.length && i < 120; i++) {
+      var line = lines[i].trim();
+      if (!line) continue;
+      var s = ocrLineScan(line);
+      if (s.junk) continue;
+      if (s.date && (s.amount === null || s.amount === undefined)) return true;
+      if (s.time && (s.amount === null || s.amount === undefined) && lastRowish(lines, i)) return true;
+    }
+    return false;
+  }
+
+  function lastRowish(lines, at) {
+    for (var j = at - 1; j >= 0 && j > at - 4; j--) {
+      var s = ocrLineScan(lines[j].trim());
+      if (s.amount) return true;
+    }
+    return false;
+  }
+
+  /* 붙여넣은 글·CSV·사진 글자를 알아서 맞는 파서로 */
+  function parseKakaoAuto(input, opts) {
+    opts = opts || {};
+    var text = input === null || input === undefined ? '' : String(input);
+    var lines = text.replace(/\r\n?/g, '\n').split('\n');
+    if (detectDelimiter(lines)) return parseKakaoText(text, opts);
+    if (kakaoLooksOcr(text)) return parseKakaoOcr(text, opts);
+    return parseKakaoText(text, opts);
+  }
+
   return {
     STATUS: STATUS,
     num: num,
     fmt: fmt,
     decodeKakaoBytes: decodeKakaoBytes,
     parseKakaoDate: parseKakaoDate,
+    normalizeOcrText: normalizeOcrText,
+    ocrLineScan: ocrLineScan,
+    ocrFindDate: ocrFindDate,
+    parseKakaoOcr: parseKakaoOcr,
+    parseKakaoAuto: parseKakaoAuto,
+    kakaoLooksOcr: kakaoLooksOcr,
     parseKakaoAmount: parseKakaoAmount,
     parseKakaoText: parseKakaoText,
     kakaoMatchMember: kakaoMatchMember,

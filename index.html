@@ -15,7 +15,7 @@
 <link rel="manifest" href="manifest.json">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
-<link rel="stylesheet" href="styles.css">
+<link rel="stylesheet" href="styles.css?v=3">
 </head>
 <body>
 <div class="app">
@@ -57,6 +57,43 @@
       <button type="button" data-tab="expenses">지출</button>
     </div>
   </nav>
+
+  <!-- ===== 카뱅 내역 불러오기 (관리자 · 월별 회비/지출 어느 탭에서든) ===== -->
+  <div class="card pad kakao-panel" id="kakaoPanel" hidden>
+    <div class="sec-h"><h2>카카오뱅크 거래내역</h2><span class="r" id="kakaoState">사진 · 붙여넣기 · 파일</span></div>
+
+    <div class="ocr-box">
+      <div class="row">
+        <label class="btn sm primary" id="kakaoImgLabel">📷 캡처 사진 올리기<input type="file" id="kakaoImg" accept="image/*" multiple hidden></label>
+        <span class="ocr-state" id="ocrState">입금·지출 화면을 사진으로 찍어 올리면 글자를 읽어요 (여러 장 가능)</span>
+      </div>
+      <div class="ocr-thumbs" id="ocrThumbs" hidden></div>
+      <div class="ocr-prog" id="ocrProg" hidden>
+        <div class="bar"><i id="ocrBar" style="width:0%"></i></div>
+        <span id="ocrProgText"></span>
+      </div>
+    </div>
+
+    <label class="f"><span>거래내역 (사진에서 읽은 글 · 직접 고쳐도 됩니다)</span>
+      <textarea id="kakaoText" rows="5" spellcheck="false" placeholder="예) 12월 14일 월요일 / 김민수  +20,000원 / 14:23 · 입금 / 동네마트  -35,000원"></textarea>
+    </label>
+    <div class="row" style="margin-top:8px">
+      <label class="btn sm" id="kakaoFileLabel">CSV·TSV 파일<input type="file" id="kakaoFile" accept=".csv,.tsv,.txt,text/csv,text/plain,text/tab-separated-values" hidden></label>
+      <button class="btn sm primary" type="button" id="btnKakaoParse" data-act="kakaoParse">내역 분석</button>
+      <button class="btn sm" type="button" data-act="kakaoClear">지우기</button>
+      <button class="btn sm ghost" type="button" data-act="kakaoClose">닫기</button>
+    </div>
+    <p class="hint" id="kakaoHint">카카오뱅크 앱 거래내역 화면을 캡처해 사진으로 올리거나, 내역을 복사해 붙여넣거나, 내려받은 CSV·TSV 파일을 열어 주세요. 입금은 회원 회비로, 출금은 지출로 잡아 드려요.</p>
+
+    <div id="kakaoPreview" hidden>
+      <div class="kakao-sum" id="kakaoSum"></div>
+      <div class="kakao-list" id="kakaoList"></div>
+      <div class="row" style="margin-top:9px">
+        <button class="btn primary" type="button" id="kakaoApply" data-act="kakaoApply">선택 항목 반영</button>
+        <span class="kakao-note" id="kakaoApplyNote">회비와 똑같으면 자동 계산, 다르면 입금액을 그대로 넣습니다.</span>
+      </div>
+    </div>
+  </div>
 
   <main>
 
@@ -142,31 +179,8 @@
     <!-- ===== 월별 회비 ===== -->
     <section id="pane-monthly" hidden>
       <div class="kakao-top" id="kakaoBar" hidden>
-        <button class="btn sm primary" type="button" id="btnKakao" data-act="kakaoOpen">카뱅 내역 불러오기</button>
-        <span class="kakao-top-note">카카오뱅크 거래내역을 붙여넣으면 입금자를 회원과 자동으로 맞춰 드려요.</span>
-      </div>
-
-      <div class="card pad kakao-panel" id="kakaoPanel" hidden>
-        <div class="sec-h"><h2>카카오뱅크 거래내역</h2><span class="r" id="kakaoState">붙여넣기 또는 파일</span></div>
-        <label class="f"><span>거래내역 붙여넣기</span>
-          <textarea id="kakaoText" rows="5" spellcheck="false" placeholder="예) 2027.01.05 14:23  홍길동(1월회비)  +20,000원"></textarea>
-        </label>
-        <div class="row" style="margin-top:8px">
-          <label class="btn sm" id="kakaoFileLabel">CSV·TSV 파일<input type="file" id="kakaoFile" accept=".csv,.tsv,.txt,text/csv,text/plain,text/tab-separated-values" hidden></label>
-          <button class="btn sm primary" type="button" id="btnKakaoParse" data-act="kakaoParse">내역 분석</button>
-          <button class="btn sm" type="button" data-act="kakaoClear">지우기</button>
-          <button class="btn sm ghost" type="button" data-act="kakaoClose">닫기</button>
-        </div>
-        <p class="hint" id="kakaoHint">카카오뱅크 앱의 거래내역을 복사해 붙여넣거나, 내려받은 CSV·TSV 파일을 열어 주세요. 날짜·금액·입금자만 있으면 됩니다.</p>
-
-        <div id="kakaoPreview" hidden>
-          <div class="kakao-sum" id="kakaoSum"></div>
-          <div class="kakao-list" id="kakaoList"></div>
-          <div class="row" style="margin-top:9px">
-            <button class="btn primary" type="button" id="kakaoApply" data-act="kakaoApply">선택 항목 반영</button>
-            <span class="kakao-note" id="kakaoApplyNote">회비와 똑같으면 자동 계산, 다르면 입금액을 그대로 넣습니다.</span>
-          </div>
-        </div>
+        <button class="btn sm primary" type="button" id="btnKakao" data-act="kakaoOpen" data-from="monthly">카뱅 내역 불러오기</button>
+        <span class="kakao-top-note">거래내역 사진(캡처)이나 붙여넣은 글로 입금자를 회원과 자동으로 맞춰 드려요.</span>
       </div>
 
       <div class="chips" id="monthChips"></div>
@@ -192,6 +206,11 @@
 
     <!-- ===== 지출 ===== -->
     <section id="pane-expenses" hidden>
+      <div class="kakao-top" id="kakaoBarExp" hidden>
+        <button class="btn sm primary" type="button" id="btnKakaoExp" data-act="kakaoOpen" data-from="expenses">카뱅 내역 불러오기</button>
+        <span class="kakao-top-note">카뱅 출금 화면을 캡처해 올리면 지출로, 입금 화면은 회비로 잡아 드려요.</span>
+      </div>
+
       <div class="card" id="expFormCard" hidden>
         <form class="exp-form" id="expForm" novalidate>
           <div class="full" style="font-size:13px;font-weight:700;color:var(--ink2)" id="expFormTitle">지출 추가</div>
@@ -249,8 +268,8 @@
 
 <script src="vendor/supabase-js-2.120.0.js"></script>
 <script src="config.js"></script>
-<script src="core.js"></script>
-<script src="store.js"></script>
-<script src="app.js"></script>
+<script src="core.js?v=3"></script>
+<script src="store.js?v=3"></script>
+<script src="app.js?v=3"></script>
 </body>
 </html>

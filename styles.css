@@ -257,6 +257,12 @@ input, select, textarea {
   min-width: 0; appearance: none; -webkit-appearance: none;
 }
 input[type="number"] { font-family: var(--mono); }
+/* 체크박스는 브라우저 기본 모양을 살린다 (appearance:none 이면 체크 표시가 사라진다) */
+input[type="checkbox"] {
+  -webkit-appearance: auto; appearance: auto; accent-color: var(--brand);
+  width: 17px; height: 17px; min-width: 17px; padding: 0; border: 0; background: none;
+  margin: 0;
+}
 input:focus, select:focus, textarea:focus { outline: none; border-color: var(--brand); box-shadow: 0 0 0 3px var(--focus); }
 input::placeholder { color: var(--ink3); }
 select {
@@ -450,9 +456,26 @@ body.modal-open { overflow: hidden; }
   margin: 2px 0 8px;
 }
 .kakao-top-note { font-size: 11px; color: var(--ink3); line-height: 1.45; min-width: 0; }
-.kakao-panel { margin-bottom: 9px; scroll-margin-top: 62px; }
+.kakao-panel { margin: 6px 0 10px; scroll-margin-top: 62px; }
 .kakao-panel .sec-h { margin: 0 0 8px; }
 .kakao-panel .hint { font-size: 11.5px; color: var(--ink2); margin: 8px 0 0; line-height: 1.5; }
+
+/* 캡처 사진 올리기 (OCR) */
+.ocr-box {
+  border: 1px dashed var(--line); border-radius: 12px; padding: 9px 10px;
+  background: var(--field); margin-bottom: 9px;
+}
+.ocr-state { flex: 1 1 150px; min-width: 0; font-size: 11px; color: var(--ink3); line-height: 1.45; }
+.ocr-thumbs { display: flex; gap: 6px; overflow-x: auto; margin-top: 8px; padding-bottom: 2px; }
+.ocr-thumbs img {
+  width: 46px; height: 74px; object-fit: cover; object-position: top;
+  border: 1px solid var(--line); border-radius: 7px; background: var(--bg); flex: 0 0 auto;
+}
+.ocr-prog { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+.ocr-prog .bar { flex: 1 1 auto; margin-top: 0; height: 6px; }
+.ocr-prog span { font-size: 10.5px; color: var(--ink2); font-family: var(--mono); white-space: nowrap; }
+.kakao-sh-exp { color: var(--brand); scroll-margin-top: 70px; }
+#kakaoExpGroup { scroll-margin-top: 70px; }
 #kakaoText { min-height: 92px; resize: vertical; font-family: var(--mono); font-size: 12.5px; line-height: 1.6; }
 .kakao-sum {
   font-size: 11.5px; color: var(--ink2); font-family: var(--mono);
