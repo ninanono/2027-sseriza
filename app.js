@@ -1,0 +1,1104 @@
+/* ============================================================
+   모임회비 장부 — 화면
+   계산 core.js · 저장 store.js · 누구나 보기 / 관리자만 수정
+   ============================================================ */
+(function () {
+  'use strict';
+
+  var C = window.MoimCore;
+  var N = 8;                 /* 고정 인원 */
+  var YEAR_DEFAULT = 2026;
+  var START_DEFAULT = 12;
+
+  var S = {
+    year: YEAR_DEFAULT,
+    startMonth: START_DEFAULT,
+    carry: 0,
+    fee: 20000,
+    unit: 10000,
+    refDate: '',             /* '' 이면 오늘 날짜를 기준일로 쓴다 */
+    refAuto: true,
+    members: [],
+    payments: {},
+    expenses: [],
+    tab: 'summary',
+    month: START_DEFAULT,
+    openIdx: null,
+    expEdit: null,
+    expFilter: 0,
+    delId: null,
+    wipe: false,
+    pending: null,
+    loaded: false,
+    admin: false,
+    email: ''
+  };
+
+  var DB = null;
+  var V = null;
+  var toastTimer = null;
+
+  /* ---------------- 도구 ---------------- */
+
+  function $(id) { return document.getElementById(id); }
+
+  function esc(s) {
+    return String(s === null || s === undefined ? '' : s)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  function money(n) { return C.fmt(n); }
+
+  function signed(n) {
+    var v = Math.round(n);
+    if (v > 0) return '+' + C.fmt(v);
+    if (v < 0) return '−' + C.fmt(-v);
+    return '0';
+  }
+
+  function isAdmin() { return !!(DB && DB.mode === 'remote' && S.admin); }
+
+  function toast(msg) {
+    var t = $('toast');
+    if (!t) return;
+    t.textContent = msg;
+    t.classList.add('on');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { t.classList.remove('on'); }, 2600);
+  }
+
+  function copyText(text) {
+    function fallback() {
+      var ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.top = '-1000px';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try { ta.setSelectionRange(0, text.length); } catch (e) {}
+      var ok = false;
+      try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+      document.body.removeChild(ta);
+      toast(ok ? '공지 문구를 복사했어요' : '아래 미리보기를 길게 눌러 복사해 주세요');
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () {
+        toast('공지 문구를 복사했어요 — 단톡방에 붙여넣기');
+      }, fallback);
+    } else {
+      fallback();
+    }
+  }
+
+  function download(name, mime, text) {
+    var blob = new Blob([text], { type: mime });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    a.rel = 'noopener';
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(function () {
+      URL.revokeObjectURL(url);
+      if (a.parentNode) a.parentNode.removeChild(a);
+    }, 5000);
+    toast(name + ' 내려받는 중');
+  }
+
+  /* ---------------- 상태 → 계산 ---------------- */
+
+  function refIso() { return S.refDate || C.todayISO(); }
+
+  function view() {
+    if (!V) {
+      V = C.buildYear({
+        year: S.year, startMonth: S.startMonth, baseCarry: S.carry,
+        fee: S.fee, unit: S.unit, refDate: refIso(),
+        members: S.members.length ? S.members : C.defaultMembers(),
+        payments: S.payments, expenses: S.expenses
+      });
+    }
+    return V;
+  }
+
+  function applyData(d) {
+    S.year = d.settings.year;
+    S.startMonth = d.settings.startMonth;
+    S.carry = d.settings.baseCarry;
+    S.fee = d.settings.fee;
+    S.unit = d.settings.unit;
+    S.refAuto =!d.settings.refDate;
+    S.refDate = d.settings.refDate || '';
+    S.members = d.members.slice(0, N);
+    while (S.members.length < N) S.members.push('회원 ' + (S.members.length + 1));
+    S.payments = d.payments || {};
+    S.expenses = (d.expenses || []).slice();
+    S.loaded = true;
+    V = null;
+    if (!(S.month >= 1 && S.month <= 12)) S.month = view().focusMonth;
+  }
+
+  function emptyState() {
+    return {
+      settings: { year: YEAR_DEFAULT, startMonth: START_DEFAULT, baseCarry: 0, fee: 20000, unit: 10000, refDate: '' },
+      members: C.defaultMembers(),
+      payments: {},
+      expenses: []
+    };
+  }
+
+  /* ---------------- 연결 상태 ---------------- */
+
+  function setStatus(kind, text) {
+    var dot = $('liveDot');
+    if (dot) dot.className = 'dot' + (kind === 'live' ? ' live' : kind === 'ok' ? ' ok' : kind === 'err' ? ' err' : '');
+    if ($('statusText')) $('statusText').textContent = text;
+  }
+
+  function showErr(msg) {
+    var b = $('errBanner');
+    if (!b) return;
+    if (!msg) { b.hidden = true; b.textContent = ''; return; }
+    b.textContent = '⚠ ' + msg;
+    b.hidden = false;
+  }
+
+  /* ---------------- 그리기 ---------------- */
+
+  function render(opts) {
+    opts = opts || {};
+    V = null;
+    var v = view();
+    $('hdSub').textContent = v.year + '년 · ' + v.startMonth + '월부터 · ' + N + '명 · 기준 ' + refLabel(v);
+    if (opts.settings) renderSettings(v);
+    renderSummary(v);
+    renderMonthly(v);
+    renderExpenses(v);
+    applyLock();
+  }
+
+  function refLabel(v) {
+    var p = C.parseISO(v.refDate);
+    return p ? p.m + '/' + p.d : v.refDate;
+  }
+
+  function shortDate(iso) {
+    var p = C.parseISO(iso);
+    return p ? p.m + '/' + p.d : iso;
+  }
+
+  function renderSummary(v) {
+    var mon = v.months[v.focusMonth - 1];
+
+    var nothing = Object.keys(S.payments).length === 0 && S.expenses.length === 0;
+    $('balanceNum').textContent = money(v.currentBalance);
+    var flow = '이월 ' + money(mon.carryIn) + ' + 수입 ' + money(mon.feeIn + mon.penIn) + ' − 지출 ' + money(mon.exp);
+    $('balanceSub').textContent = v.focusMonth + '월 말 기준 · ' + (nothing ? '아직 기록이 없어요' : flow);
+
+    var total = mon.rows.length;
+    var paidRate = total ? Math.round((mon.paidCount / total) * 100) : 0;
+
+    var lateCount = mon.rows.filter(function (r) { return r.status === 'late'; }).length;
+    var partialCount = mon.rows.filter(function (r) { return r.status === 'partial'; }).length;
+    var soonCount = mon.rows.filter(function (r) { return r.status === 'unpaid_soon'; }).length;
+
+    var stats = [];
+    stats.push(cardStat(v.focusMonth + '월 납부', mon.paidCount + '<span class="u">/' + total + '명</span>',
+      '', '<div class="bar"><i style="width:' + paidRate + '%"></i></div>'));
+    stats.push(cardStat(v.focusMonth + '월 미납', mon.unpaidCount + (mon.unpaidCount ? '명' : ''),
+      mon.unpaidCount ? money(mon.unpaidSum) + '원' : '전원 완납'));
+    stats.push(cardStat(v.focusMonth + '월 벌금', money(mon.penAccrued),
+      '원', [lateCount ? '지연 ' + lateCount : '',
+        partialCount ? '일부 ' + partialCount : '',
+        (mon.unpaidCount - soonCount) > 0 ? '미납 ' + (mon.unpaidCount - soonCount) : '',
+        soonCount ? '미납중 ' + soonCount : ''].filter(Boolean).join(' · ') || '벌금 없음'));
+    stats.push(cardStat(v.year + '년 지출', money(v.totals.exp), '원',
+      '벌금 수입 ' + money(v.totals.penIn) + '원'));
+    $('stats').innerHTML = stats.join('');
+
+    /* 미납자 */
+    var un = mon.rows.filter(function (r) { return r.unpaid > 0; });
+    if (nothing && un.length) {
+      $('unpaidBox').innerHTML = '<div class="none">아직 입금 기록이 없어요 · ' + un.length + '명 ' + money(mon.unpaidSum) + '원</div>';
+    } else if (!un.length) {
+      $('unpaidBox').innerHTML = '<div class="none">' + v.focusMonth + '월은 미납자가 없어요' +
+        (mon.state === 'planned' ? ' (아직 시작하지 않은 달)' : '') + '</div>';
+    } else {
+      $('unpaidBox').innerHTML = un.map(function (r) {
+        var cls = r.status === 'unpaid_soon' ? 'nchip grace' : 'nchip';
+        return '<span class="' + cls + '">' + esc(r.name) + ' <b>' + money(r.unpaid) + '원</b></span>';
+      }).join('');
+    }
+    $('firstHint').hidden = !nothing;
+    $('unpaidTitle').textContent = v.focusMonth + '월 미납';
+    $('unpaidRight').textContent = un.length ? un.length + '명 · ' + money(mon.unpaidSum) + '원' : '';
+
+    renderLedger(v);
+  }
+
+  function cardStat(k, val, unit, sub) {
+    return '<div class="stat"><div class="k">' + esc(k) + '</div>' +
+      '<div class="v">' + val + (unit ? '<span class="u">' + unit + '</span>' : '') + '</div>' +
+      (sub ? (sub.charAt(0) === '<' ? sub : '<div class="s">' + esc(sub) + '</div>') : '') + '</div>';
+  }
+
+  function ledgerGroups(v) {
+    var groups = [], buf = null;
+    v.months.forEach(function (mon) {
+      if (mon.state === 'excluded') {
+        if (buf) { buf.to = mon.month; buf.last = mon; }
+        else { buf = { from: mon.month, to: mon.month, last: mon }; }
+        return;
+      }
+      if (buf) { groups.push(buf); buf = null; }
+      groups.push({ single: mon });
+    });
+    if (buf) groups.push(buf);
+    return groups;
+  }
+
+  function renderLedger(v) {
+    var mHtml = ledgerGroups(v).map(function (g) {
+      if (!g.single) {
+        var label = g.from === g.to ? g.from + '월' : g.from + '~' + g.to + '월';
+        return '<div class="lrow dim"><div class="m">' + label + ' <span class="mini">집계 제외</span></div>' +
+          '<div class="end">' + money(g.last.carryOut) + '</div>' +
+          '<div class="flow"><span>집계 시작 ' + v.startMonth + '월 이전</span></div></div>';
+      }
+      var mon = g.single;
+      var cls = 'lrow' + (mon.month === v.focusMonth ? ' now' : '');
+      var tag = mon.state === 'planned' ? '<span class="mini">예정</span>' : '';
+      var un = mon.unpaidCount
+        ? '<div class="un">미납 ' + mon.unpaidCount + '명 · ' + money(mon.unpaidSum) + '원</div>' : '';
+      return '<div class="' + cls + '">' +
+        '<div class="m">' + mon.month + '월 ' + tag + '</div>' +
+        '<div class="end">' + money(mon.carryOut) + '</div>' +
+        '<div class="flow"><span>이월 <b>' + money(mon.carryIn) + '</b></span>' +
+        '<span>회비 <b>' + signed(mon.feeIn) + '</b></span>' +
+        '<span>벌금 <b>' + signed(mon.penIn) + '</b></span>' +
+        '<span>지출 <b>' + (mon.exp ? '−' + money(mon.exp) : '0') + '</b></span></div>' +
+        un + '</div>';
+    }).join('');
+    $('ledgerMobile').innerHTML = mHtml;
+
+    var rows = ledgerGroups(v).map(function (g) {
+      if (!g.single) {
+        var label = g.from === g.to ? g.from + '월' : g.from + '~' + g.to + '월';
+        return '<tr class="dim"><td class="m">' + label + '</td><td>—</td><td>—</td><td>—</td><td>—</td>' +
+          '<td class="end">' + money(g.last.carryOut) + '</td><td>—</td><td>—</td></tr>';
+      }
+      var mon = g.single;
+      var cls = mon.month === v.focusMonth ? ' class="now"' : '';
+      return '<tr' + cls + '><td class="m">' + mon.month + '월</td>' +
+        '<td>' + money(mon.carryIn) + '</td>' +
+        '<td>' + money(mon.feeIn) + '</td>' +
+        '<td>' + money(mon.penIn) + '</td>' +
+        '<td>' + money(mon.exp) + '</td>' +
+        '<td class="end">' + money(mon.carryOut) + '</td>' +
+        '<td>' + (mon.unpaidCount || '') + '</td>' +
+        '<td>' + (mon.unpaidSum ? money(mon.unpaidSum) : '') + '</td></tr>';
+    }).join('');
+    $('ledgerWide').innerHTML = rows;
+    $('ledgerFoot').innerHTML = '<tr><td class="m">연간</td><td>' + money(v.baseCarry) + '</td>' +
+      '<td>' + money(v.totals.feeIn) + '</td><td>' + money(v.totals.penIn) + '</td>' +
+      '<td>' + money(v.totals.exp) + '</td><td class="end">' + money(v.yearEnd) + '</td>' +
+      '<td></td><td></td></tr>';
+  }
+
+  function scrollChipTo(id) {
+    var box = $(id);
+    if (!box || !box.offsetParent) return;
+    var on = box.querySelector('.on');
+    if (!on) return;
+    box.scrollLeft = Math.max(0, on.offsetLeft - 24);
+  }
+
+  function renderMonthly(v) {
+    var mon = v.months[S.month - 1];
+    var admin = isAdmin();
+
+    /* 월 칩 */
+    $('monthChips').innerHTML = v.months.map(function (m) {
+      var on = m.month === S.month ? ' class="on"' : '';
+      var dot = (m.unpaidCount && m.state === 'active') ? '<span class="dot"></span>' : '';
+      return '<button type="button"' + on + ' data-act="month" data-m="' + m.month + '">' + m.month + '월' + dot + '</button>';
+    }).join('');
+
+    /* 요약 줄 */
+    var strip = [];
+    strip.push(cardStat('회비 수입', money(mon.feeIn), '원', ''));
+    strip.push(cardStat('벌금 수입', money(mon.penIn), '원', ''));
+    strip.push(cardStat('지출', money(mon.exp), '원', mon.expCount ? mon.expCount + '건' : ''));
+    strip.push(cardStat('월말 잔액', money(mon.carryOut), '원', '이월 ' + money(mon.carryIn)));
+    $('monthStrip').innerHTML = strip.join('');
+
+    /* 명단 */
+    if (mon.state === 'excluded') {
+      $('memberList').innerHTML = '';
+      $('monthNote').hidden = false;
+      $('monthNote').className = 'note';
+      $('monthNote').textContent = '집계 시작 월(' + v.startMonth + '월)보다 앞선 달이라 집계에서 빠집니다. 설정에서 시작 월을 바꾸면 다시 계산됩니다.';
+      $('monthCard').hidden = true;
+    } else {
+      $('monthNote').hidden = mon.state !== 'planned';
+      if (mon.state === 'planned') {
+        $('monthNote').className = 'note';
+        $('monthNote').textContent = '아직 시작하지 않은 달이에요. 미리 입금일을 적어 둘 수 있고, 그 달이 되면 자동으로 계산됩니다.';
+      }
+      $('monthCard').hidden = false;
+      $('memberList').innerHTML = mon.rows.map(function (r) {
+        var open = admin && S.openIdx === r.index;
+        var sub;
+        if (r.status === 'excluded') sub = '집계 제외';
+        else if (r.status === 'planned') sub = '예정';
+        else if (r.day === null) sub = (r.penalty ? '미납 · 벌금 ' + money(r.penalty) + '원' : '미납');
+        else sub = r.day + '일 입금' + (r.penalty ? ' · 벌금 ' + money(r.penalty) + '원' : ' · 벌금 없음');
+        return '<div class="mrow' + (open ? ' open' : '') + (admin ? '' : ' ro') + '" data-row="' + r.index + '">' +
+          '<button type="button" class="mbtn" data-act="toggle" data-i="' + r.index + '">' +
+          '<span class="c-nm"><span class="nm">' + esc(r.name) + '</span><span class="sub">' + esc(sub) + '</span></span>' +
+          '<span class="c-day">' + (r.day === null ? '미납' : r.day + '일') + '</span>' +
+          '<span class="c-fee">' + money(r.fee) + '</span>' +
+          '<span class="c-pen">' + (r.penalty ? money(r.penalty) : '—') + '</span>' +
+          '<span class="c-tot">' + money(r.total) + '</span>' +
+          '<span class="c-st"><span class="chip s-' + r.status + '">' + r.statusLabel + '</span></span></button>' +
+          (open ? editHtml(r) : '') +
+          '</div>';
+      }).join('');
+    }
+
+    $('roHintMonthly').hidden = admin || !S.loaded;
+
+    if (!$('pane-monthly').hidden) scrollChipTo('monthChips');
+
+    /* 공지 */
+    $('noticeText').textContent = C.buildNotice(v, S.month);
+  }
+
+  function editHtml(r) {
+    var auto = r.total;
+    return '<div class="medit">' +
+      '<div class="grid">' +
+      '<label class="f"><span>입금일 (1~31)</span>' +
+      '<input type="number" class="dayIn" data-i="' + r.index + '" min="1" max="31" inputmode="numeric" ' +
+      'placeholder="미납" value="' + (r.day === null ? '' : r.day) + '"></label>' +
+      '<label class="f"><span>실제 입금액</span>' +
+      '<input type="number" class="amtIn" data-i="' + r.index + '" min="0" step="1000" inputmode="numeric" ' +
+      'placeholder="자동 ' + money(auto) + '" value="' + (r.manualAmount ? r.actual : '') + '"></label>' +
+      '</div>' +
+      '<p class="hint">1~5일 입금 0원 · 6~7일 0원(유예) · 8일부터 1만원씩 늘어 최대 4만원.<br>' +
+      '미납이면 비워 두세요. 날짜가 지날수록 벌금이 자동으로 쌓입니다.</p>' +
+      '<div class="acts">' +
+      '<button type="button" class="btn sm" data-act="markunpaid" data-i="' + r.index + '">미납으로</button>' +
+      '<button type="button" class="btn sm ghost" data-act="reset" data-i="' + r.index + '">입력 지우기</button>' +
+      '</div></div>';
+  }
+
+  function renderExpenses(v) {
+    var admin = isAdmin();
+    var list = C.sortExpenses(S.expenses).filter(function (x) {
+      var p = C.parseISO(x.date);
+      if (!p || p.y !== v.year) return false;
+      if (S.expFilter && p.m !== S.expFilter) return false;
+      return true;
+    });
+
+    var sum = list.reduce(function (a, x) { return a + x.amount; }, 0);
+    $('expSum').textContent = list.length ? list.length + '건 · ' + money(sum) + '원' : '';
+
+    var chips = ['<button type="button"' + (S.expFilter === 0 ? ' class="on"' : '') + ' data-act="filter" data-m="0">전체</button>'];
+    for (var m = 1; m <= 12; m++) {
+      chips.push('<button type="button"' + (S.expFilter === m ? ' class="on"' : '') + ' data-act="filter" data-m="' + m + '">' + m + '월</button>');
+    }
+    $('expFilter').innerHTML = chips.join('');
+    if (!$('pane-expenses').hidden) scrollChipTo('expFilter');
+
+    if (!list.length) {
+      $('expList').innerHTML = '<div class="empty">' + (S.expFilter ? S.expFilter + '월' : '올해') + ' 지출 내역이 없어요.' +
+        (admin ? '<br>위에서 사용 내역을 추가해 보세요.' : '') + '</div>';
+    } else {
+      $('expList').innerHTML = list.map(function (x) {
+        if (admin && S.delId === x.id) {
+          return '<div class="confirm">' + esc(x.desc) + ' ' + money(x.amount) + '원을 지울까요? ' +
+            '<button type="button" class="ibtn danger" data-act="expdelok" data-id="' + esc(x.id) + '">삭제</button>' +
+            '<button type="button" class="ibtn" data-act="expdelcancel">취소</button></div>';
+        }
+        var p = C.parseISO(x.date);
+        var meta = (p ? p.m + '/' + p.d : x.date) + ' · ' + (x.method || '기타') + (x.memo ? ' · ' + x.memo : '');
+        return '<div class="exrow"><div class="l"' + (admin ? ' data-act="expedit" data-id="' + esc(x.id) + '" style="min-width:0;cursor:pointer"' : ' style="min-width:0"') + '>' +
+          '<div class="d">' + esc(x.desc) + '</div><div class="meta">' + esc(meta) + '</div></div>' +
+          '<div class="r"><span class="amt">−' + money(x.amount) + '</span>' +
+          (admin ? '<span class="acts"><button type="button" class="ibtn" data-act="expedit" data-id="' + esc(x.id) + '">수정</button>' +
+            '<button type="button" class="ibtn" data-act="expdel" data-id="' + esc(x.id) + '">삭제</button></span>' : '') +
+          '</div></div>';
+      }).join('');
+    }
+
+    var pre = v.preStartExp;
+    $('expNote').hidden = !(pre && pre.count);
+    if (pre && pre.count) {
+      $('expNote').textContent = v.startMonth + '월 이전 지출 ' + pre.count + '건(' + money(pre.sum) +
+        '원)은 집계에서 빠집니다. 집계 시작 월이 ' + v.startMonth + '월이라 잔액에 들어가지 않아요.';
+    }
+  }
+
+  function renderSettings(v) {
+    $('inYear').value = v.year;
+    $('inStart').value = v.startMonth;
+    $('inCarry').value = C.fmt(v.baseCarry);
+    $('inFee').value = C.fmt(v.fee);
+    $('inUnit').value = C.fmt(v.unit);
+    $('inRef').value = S.refAuto ? '' : v.refDate;
+    for (var i = 0; i < N; i++) {
+      var el = $('mName' + i);
+      if (el) el.value = S.members[i];
+    }
+  }
+
+  /* ---------------- 잠금(읽기 전용) ---------------- */
+
+  function applyLock() {
+    var admin = isAdmin();
+    var demo = !DB || DB.mode !== 'remote';
+
+    document.body.classList.toggle('ro', !admin);
+
+    var cfg = $('cfgBanner');
+    if (cfg) {
+      cfg.hidden = !demo;
+      var body = $('cfgBody');
+      if (body && demo) {
+        var why = DB && DB.reason;
+        body.innerHTML = why === 'vendor'
+          ? 'Supabase 라이브러리를 불러오지 못해 샘플 데이터를 보여 주고 있어요. 인터넷에 연결한 뒤 새로고침해 주세요.'
+          : why === 'url'
+            ? '<code>config.js</code>의 <code>supabaseUrl</code>이 올바른 주소(https://…)가 아니에요. Supabase 프로젝트 URL을 넣어 주세요.'
+            : 'Supabase 연결 정보가 아직 없어요. <code>config.js</code>에 <code>supabaseUrl</code>·<code>supabaseAnonKey</code>를 넣으면 8명이 실시간으로 함께 보는 장부가 됩니다. 지금은 <b>샘플 데이터</b>로 보기만 됩니다.';
+      }
+    }
+
+    var ro = $('roBanner');
+    if (ro) ro.hidden = admin || demo || !S.loaded;
+
+    var btn = $('btnAdmin');
+    if (btn) {
+      btn.textContent = admin ? '로그아웃' : '관리자 로그인';
+      btn.classList.toggle('on', admin);
+      btn.title = admin ? (S.email || '관리자') : '관리자만 수정할 수 있어요';
+      btn.dataset.act = admin ? 'logout' : 'login';
+    }
+
+    $('expFormCard').hidden = !admin;
+    $('expLockNote').hidden = admin;
+
+    ['inYear', 'inStart', 'inCarry', 'inFee', 'inUnit', 'inRef'].forEach(function (id) {
+      var el = $(id);
+      if (el) el.disabled = !admin;
+    });
+    var names = document.querySelectorAll('#memberNames input');
+    for (var i = 0; i < names.length; i++) names[i].disabled = !admin;
+
+    $('setLockNote').hidden = admin;
+    $('refToday').hidden = !admin;
+    $('fileImp').disabled = !admin;
+    if ($('fileImpLabel')) $('fileImpLabel').hidden = !admin;
+    var wipeBtn = document.querySelector('[data-act="wipe"]');
+    if (wipeBtn) wipeBtn.hidden = !admin;
+  }
+
+  /* ---------------- 관리자 로그인 ---------------- */
+
+  function openLogin() {
+    var demo = !DB || DB.mode !== 'remote';
+    $('loginModal').hidden = false;
+    document.body.classList.add('modal-open');
+
+    var formReady = !demo;
+    $('loginEmail').disabled = !formReady;
+    $('loginPass').disabled = !formReady;
+    $('loginSubmit').disabled = !formReady;
+    $('loginSubmit').textContent = formReady ? '로그인' : '연결 후 사용';
+    $('loginErr').hidden = true;
+
+    $('loginNote').textContent = demo
+      ? '지금은 Supabase 미연결 미리보기 모드예요. config.js에 Supabase URL과 anon key를 넣으면 이 창에서 관리자로 로그인할 수 있습니다.'
+      : '회원가입은 없어요. 계정은 Supabase 대시보드 → Authentication → Users → Add user 에서 만듭니다.';
+    if (demo) {
+      $('loginEmail').value = '';
+      $('loginPass').value = '';
+    }
+    if (formReady) setTimeout(function () { $('loginEmail').focus(); }, 40);
+  }
+
+  function closeLogin() {
+    $('loginModal').hidden = true;
+    document.body.classList.remove('modal-open');
+    $('loginErr').hidden = true;
+  }
+
+  function setLoginBusy(busy) {
+    $('loginSubmit').disabled = busy;
+    $('loginSubmit').textContent = busy ? '로그인하는 중…' : '로그인';
+  }
+
+  function doLogin(e) {
+    if (e) e.preventDefault();
+    if (!DB || DB.mode !== 'remote') { toast('Supabase를 연결하면 관리자 로그인이 켜져요'); return; }
+    var email = $('loginEmail').value.trim();
+    var pass = $('loginPass').value;
+    if (!email || !pass) {
+      $('loginErr').textContent = '이메일과 비밀번호를 넣어 주세요';
+      $('loginErr').hidden = false;
+      return;
+    }
+    setLoginBusy(true);
+    $('loginErr').hidden = true;
+
+    DB.signIn(email, pass).then(function () {
+      $('loginPass').value = '';
+      closeLogin();
+      return refreshAll(true);
+    }).then(function () {
+      toast('관리자로 로그인했어요 — 이제 수정할 수 있어요');
+    }).catch(function (err) {
+      $('loginErr').textContent = window.MoimBackend.errText(err);
+      $('loginErr').hidden = false;
+    }).then(function () {
+      setLoginBusy(false);
+    });
+  }
+
+  function doLogout() {
+    if (!DB) return;
+    DB.signOut().then(function () {
+      S.openIdx = null;
+      S.expEdit = null;
+      S.delId = null;
+      resetExpForm();
+      render({ settings: true });
+      toast('로그아웃했어요 — 다시 보기 전용으로 돌아갑니다');
+    }).catch(function (err) {
+      toast('로그아웃하지 못했어요 — ' + window.MoimBackend.errText(err));
+    });
+  }
+
+  function handleAuth(admin, email) {
+    var changed = (S.admin !== admin);
+    S.admin = admin;
+    S.email = email || '';
+    if (changed) {
+      if (!admin) { S.openIdx = null; S.expEdit = null; S.delId = null; }
+      render({ settings: true });
+    } else {
+      applyLock();
+    }
+  }
+
+  /* ---------------- 서버 읽기 ---------------- */
+
+  function settingsFocused() {
+    var box = $('setBox');
+    var a = document.activeElement;
+    return !!(box && a && box.contains(a));
+  }
+
+  function refreshAll(quiet) {
+    if (!DB) return Promise.resolve();
+    return DB.load().then(function (data) {
+      var keep = settingsFocused();
+      applyData(data);
+      render({ settings: !keep });
+      showErr('');
+      setStatus('ok', '최신 상태 · ' + clock());
+      return true;
+    }).catch(function (err) {
+      var msg = window.MoimBackend.errText(err);
+      setStatus('err', '불러오지 못했어요');
+      showErr(msg);
+      if (!quiet) toast('불러오지 못했어요 — ' + msg);
+      throw err;
+    });
+  }
+
+  function clock() {
+    var d = new Date();
+    return C.pad2(d.getHours()) + ':' + C.pad2(d.getMinutes());
+  }
+
+  function handleRemoteData() {
+    if (!DB || DB.mode !== 'remote') return;
+    DB.load().then(function (data) {
+      var keep = settingsFocused();
+      applyData(data);
+      render({ settings: !keep });
+      showErr('');
+      setStatus('live', '실시간 연결됨 · ' + clock());
+      toast('다른 사람이 수정했어요 — 최신 상태로 맞췄어요');
+    }).catch(function (err) {
+      setStatus('err', '새로 고치지 못했어요');
+      showErr(window.MoimBackend.errText(err));
+    });
+  }
+
+  function handleStatus(status) {
+    if (status === 'SUBSCRIBED') setStatus('live', '실시간 연결됨 · ' + clock());
+    else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') setStatus('err', '실시간 연결이 끊겼어요 · 새로고침을 눌러 주세요');
+    else if (status === 'CLOSED') setStatus('ok', '실시간 연결이 닫혔어요');
+  }
+
+  function persist(promise, okMsg) {
+    if (!DB) return;
+    promise.then(function () {
+      if (okMsg) toast(okMsg);
+      setStatus('live', '저장됨 · ' + clock());
+    }).catch(function (err) {
+      toast('저장하지 못했어요 — ' + window.MoimBackend.errText(err));
+      refreshAll(true).catch(function () {});
+    });
+  }
+
+  /* ---------------- 수정 동작 (관리자만) ---------------- */
+
+  function setTab(tab) {
+    S.tab = tab;
+    ['summary', 'monthly', 'expenses'].forEach(function (t) {
+      var on = t === tab;
+      var b = document.querySelector('[data-tab="' + t + '"]');
+      if (b) b.classList.toggle('on', on);
+      var p = $('pane-' + t);
+      if (p) p.hidden = !on;
+    });
+    if (tab === 'monthly') scrollChipTo('monthChips');
+    if (tab === 'expenses') scrollChipTo('expFilter');
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }
+
+  function setDay(i, raw) {
+    if (!isAdmin()) { toast('관리자만 입금일을 바꿀 수 있어요'); return; }
+    var y = S.year, mo = S.month;
+    var k = C.payKey(y, mo, i);
+    var cur = S.payments[k] || { d: null, a: null };
+    var val = String(raw == null ? '' : raw).trim();
+    var d = null;
+    if (val !== '') {
+      var n = parseInt(val, 10);
+      if (!isFinite(n) || n < 1 || n > 31) {
+        toast('입금일은 1~31 사이로 넣어 주세요');
+        render();
+        return;
+      }
+      d = n;
+    }
+    var next = { d: d, a: cur.a };
+    if (next.d === null && next.a === null) delete S.payments[k]; else S.payments[k] = next;
+    render();
+    persist(DB.savePayment(y, mo, i, (next.d === null && next.a === null) ? null : next), '저장했어요');
+  }
+
+  function setAmt(i, raw) {
+    if (!isAdmin()) { toast('관리자만 금액을 바꿀 수 있어요'); return; }
+    var y = S.year, mo = S.month;
+    var k = C.payKey(y, mo, i);
+    var cur = S.payments[k] || { d: null, a: null };
+    var val = String(raw == null ? '' : raw).trim();
+    if (val !== '' && cur.d === null) {
+      toast('입금일을 먼저 넣어 주세요');
+      render();
+      return;
+    }
+    var a = null;
+    if (val !== '') a = Math.max(0, C.num(val, 0));
+    var next = { d: cur.d, a: a };
+    if (next.d === null && next.a === null) delete S.payments[k]; else S.payments[k] = next;
+    render();
+    persist(DB.savePayment(y, mo, i, (next.d === null && next.a === null) ? null : next), '저장했어요');
+  }
+
+  function clearPay(i) {
+    if (!isAdmin()) { toast('관리자만 입력을 지울 수 있어요'); return; }
+    var y = S.year, mo = S.month;
+    delete S.payments[C.payKey(y, mo, i)];
+    render();
+    persist(DB.savePayment(y, mo, i, null), '입력을 지웠어요');
+  }
+
+  function applySetting(field, el) {
+    if (!isAdmin()) { toast('관리자만 설정을 바꿀 수 있어요'); render({ settings: true }); return; }
+    var val = el.value;
+    var patch = {};
+    if (field === 'year') {
+      var y = parseInt(val, 10);
+      if (!isFinite(y) || y < 1900 || y > 2100) { toast('연도를 확인해 주세요'); el.value = S.year; return; }
+      S.year = y; patch.year = y;
+    } else if (field === 'start') {
+      var m = parseInt(val, 10);
+      if (!isFinite(m) || m < 1 || m > 12) { toast('시작 월은 1~12'); el.value = S.startMonth; return; }
+      S.startMonth = m; patch.startMonth = m;
+    } else if (field === 'carry') {
+      S.carry = C.num(val, 0); patch.baseCarry = S.carry;
+    } else if (field === 'fee') {
+      S.fee = Math.max(0, C.num(val, 20000)); patch.fee = S.fee;
+    } else if (field === 'unit') {
+      S.unit = Math.max(0, C.num(val, 10000)); patch.unit = S.unit;
+    } else if (field === 'ref') {
+      if (val && !C.parseISO(val)) { toast('날짜를 확인해 주세요'); el.value = S.refDate; return; }
+      S.refDate = val || '';
+      S.refAuto = !val;
+      patch.refDate = S.refDate;
+    }
+    if (field === 'carry') el.value = C.fmt(S.carry);
+    if (field === 'fee') el.value = C.fmt(S.fee);
+    if (field === 'unit') el.value = C.fmt(S.unit);
+    render({ settings: true });
+    persist(DB.saveSettings(patch), '설정을 저장했어요');
+  }
+
+  function refToToday() {
+    if (!isAdmin()) return;
+    S.refDate = '';
+    S.refAuto = true;
+    render({ settings: true });
+    persist(DB.saveSettings({ refDate: '' }), '기준일을 오늘로 되돌렸어요');
+  }
+
+  function resetExpForm() {
+    S.expEdit = null;
+    $('expFormTitle').textContent = '지출 추가';
+    $('btnExpSave').textContent = '추가하기';
+    $('btnExpCancel').hidden = true;
+    $('expDesc').value = '';
+    $('expAmount').value = '';
+    $('expMemo').value = '';
+    $('expDate').value = C.todayISO();
+  }
+
+  function submitExpense(e) {
+    e.preventDefault();
+    if (!isAdmin()) { toast('관리자만 지출을 기록할 수 있어요'); return; }
+    var date = $('expDate').value;
+    var desc = $('expDesc').value.trim();
+    var amount = C.num($('expAmount').value, 0);
+    var method = $('expMethod').value;
+    var memo = $('expMemo').value.trim();
+
+    if (!C.parseISO(date)) { toast('날짜를 넣어 주세요'); return; }
+    if (!desc) { toast('사용 내용을 넣어 주세요'); $('expDesc').focus(); return; }
+    if (!(amount > 0)) { toast('금액을 넣어 주세요'); $('expAmount').focus(); return; }
+
+    var editing = !!S.expEdit;
+    var item = {
+      id: S.expEdit || (String(Date.now()) + Math.random().toString(36).slice(2, 6)),
+      date: date, desc: desc, amount: amount, method: method, memo: memo
+    };
+
+    var found = false;
+    for (var i = 0; i < S.expenses.length; i++) {
+      if (S.expenses[i].id === item.id) { S.expenses[i] = item; found = true; }
+    }
+    if (!found) S.expenses.push(item);
+
+    resetExpForm();
+    render();
+    persist(DB.saveExpense(item), editing ? '지출을 고쳤어요' : money(amount) + '원 지출을 추가했어요');
+  }
+
+  function startEditExp(id) {
+    if (!isAdmin()) { toast('관리자만 지출을 고칠 수 있어요'); return; }
+    var x = null;
+    for (var i = 0; i < S.expenses.length; i++) if (S.expenses[i].id === id) x = S.expenses[i];
+    if (!x) return;
+    S.expEdit = id;
+    $('expDate').value = x.date;
+    $('expDesc').value = x.desc;
+    $('expAmount').value = x.amount;
+    $('expMethod').value = x.method;
+    $('expMemo').value = x.memo;
+    $('expFormTitle').textContent = '지출 수정';
+    $('btnExpSave').textContent = '수정 저장';
+    $('btnExpCancel').hidden = false;
+    $('expFormCard').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+
+  function cancelEditExp() { resetExpForm(); }
+
+  /* ---------------- 백업 · 복원 ---------------- */
+
+  function backupJson() {
+    var obj = C.backupObject(
+      { year: S.year, startMonth: S.startMonth, baseCarry: S.carry, fee: S.fee, unit: S.unit, refDate: S.refDate || C.todayISO() },
+      S.members, S.payments, S.expenses
+    );
+    var d = C.parseISO(S.refDate) ? S.refDate : C.todayISO();
+    download('모임회비_백업_' + d + '.json', 'application/json', JSON.stringify(obj, null, 2));
+  }
+
+  function csvSummary() {
+    download('모임회비_정산_' + S.year + '년.csv', 'text/csv;charset=utf-8', '\ufeff' + C.summaryCsv(view()));
+  }
+  function csvPayments() {
+    download('모임회비_납부_' + S.year + '년.csv', 'text/csv;charset=utf-8', '\ufeff' + C.paymentCsv(view()));
+  }
+  function csvExpenses() {
+    download('모임회비_지출_' + S.year + '년.csv', 'text/csv;charset=utf-8', '\ufeff' + C.expenseCsv(view(), S.expenses));
+  }
+
+  function handleFile(file) {
+    if (!file) return;
+    if (!isAdmin()) { toast('백업 복원은 관리자만 할 수 있어요'); return; }
+    var reader = new FileReader();
+    reader.onload = function () {
+      try {
+        var obj = JSON.parse(String(reader.result));
+        S.pending = C.readBackup(obj);
+        var p = S.pending;
+        $('impMsg').textContent = '백업 파일을 찾았어요 · ' + p.settings.year + '년 ' + p.members.length + '명 · 납부 ' +
+          Object.keys(p.payments).length + '건 · 지출 ' + p.expenses.length + '건. 지금 기록을 모두 바꿀까요?';
+        $('impBox').hidden = false;
+      } catch (err) {
+        $('impBox').hidden = true;
+        toast('불러올 수 없는 파일이에요');
+      }
+    };
+    reader.onerror = function () { toast('파일을 읽지 못했어요'); };
+    reader.readAsText(file);
+  }
+
+  function applyImport() {
+    if (!isAdmin() || !S.pending) return;
+    var p = S.pending;
+    var btn = $('impBox').querySelector('button');
+    if (btn) { btn.disabled = true; btn.textContent = '불러오는 중…'; }
+    DB.replaceAll(p).then(function () {
+      S.pending = null;
+      $('impBox').hidden = true;
+      $('fileImp').value = '';
+      if (btn) { btn.disabled = false; btn.textContent = '불러오기'; }
+      return refreshAll(true);
+    }).then(function () {
+      toast('백업을 불러왔어요');
+    }).catch(function (err) {
+      if (btn) { btn.disabled = false; btn.textContent = '불러오기'; }
+      toast('복원하지 못했어요 — ' + window.MoimBackend.errText(err));
+    });
+  }
+
+  function wipeAll() {
+    if (!isAdmin()) return;
+    var empty = {
+      settings: { year: YEAR_DEFAULT, startMonth: START_DEFAULT, baseCarry: 0, fee: 20000, unit: 10000, refDate: '' },
+      members: C.defaultMembers(),
+      payments: {},
+      expenses: []
+    };
+    $('wipeBox').hidden = true;
+    DB.replaceAll(empty).then(function () {
+      return refreshAll(true);
+    }).then(function () {
+      toast('모든 기록을 지웠어요');
+    }).catch(function (err) {
+      toast('지우지 못했어요 — ' + window.MoimBackend.errText(err));
+    });
+  }
+
+  /* ---------------- 이벤트 ---------------- */
+
+  function fillSelects() {
+    var html = '';
+    for (var m = 1; m <= 12; m++) html += '<option value="' + m + '">' + m + '월</option>';
+    var el = $('inStart');
+    if (el) el.innerHTML = html;
+  }
+
+  function buildNameInputs() {
+    var html = '';
+    for (var i = 0; i < N; i++) {
+      html += '<label class="f"><span>' + (i + 1) + '번</span>' +
+        '<input type="text" id="mName' + i + '" data-idx="' + i + '" maxlength="12" autocomplete="off"></label>';
+    }
+    $('memberNames').innerHTML = html;
+  }
+
+  function onAction(act, el) {
+    var i = el.dataset.i !== undefined ? parseInt(el.dataset.i, 10) : null;
+    switch (act) {
+      case 'tab': setTab(el.dataset.tab); break;
+      case 'gear':
+        setTab('summary');
+        $('setBox').open = true;
+        $('setBox').scrollIntoView({ behavior: 'smooth', block: 'start' });
+        break;
+      case 'month':
+        S.month = parseInt(el.dataset.m, 10);
+        S.openIdx = null;
+        render();
+        break;
+      case 'toggle':
+        if (!isAdmin()) { toast('관리자만 입금일을 바꿀 수 있어요'); return; }
+        S.openIdx = (S.openIdx === i) ? null : i;
+        render();
+        break;
+      case 'markunpaid': setDay(i, ''); break;
+      case 'reset': clearPay(i); break;
+      case 'copy': copyText($('noticeText').textContent); break;
+      case 'filter':
+        S.expFilter = parseInt(el.dataset.m, 10);
+        render();
+        break;
+      case 'expedit': startEditExp(el.dataset.id); break;
+      case 'expdel':
+        if (!isAdmin()) { toast('관리자만 지출을 지울 수 있어요'); return; }
+        S.delId = el.dataset.id;
+        render();
+        break;
+      case 'expdelcancel':
+        S.delId = null;
+        render();
+        break;
+      case 'expdelok': {
+        if (!isAdmin()) return;
+        var id = S.delId;
+        S.expenses = S.expenses.filter(function (x) { return x.id !== id; });
+        S.delId = null;
+        render();
+        persist(DB.deleteExpense(id), '지출을 지웠어요');
+        break;
+      }
+      case 'json': backupJson(); break;
+      case 'csv1': csvSummary(); break;
+      case 'csv2': csvPayments(); break;
+      case 'csv3': csvExpenses(); break;
+      case 'impok': applyImport(); break;
+      case 'impcancel':
+        S.pending = null;
+        $('impBox').hidden = true;
+        $('fileImp').value = '';
+        break;
+      case 'wipe':
+        if (!isAdmin()) return;
+        S.wipe = true;
+        $('wipeBox').hidden = false;
+        break;
+      case 'wipeok': wipeAll(); break;
+      case 'wipecancel':
+        S.wipe = false;
+        $('wipeBox').hidden = true;
+        break;
+      case 'refresh':
+        setStatus('connecting', '새로 고치는 중…');
+        refreshAll(false).then(function () { toast('새로 고쳤어요'); }).catch(function () {});
+        break;
+      case 'refToday': refToToday(); break;
+      case 'login': openLogin(); break;
+      case 'logout': doLogout(); break;
+      case 'loginclose': closeLogin(); break;
+    }
+  }
+
+  function bindEvents() {
+    document.addEventListener('click', function (e) {
+      var el = e.target.closest ? e.target.closest('[data-act],[data-tab]') : null;
+      if (!el) return;
+      if (el.dataset.tab) { setTab(el.dataset.tab); return; }
+      var act = el.dataset.act;
+      if (!act) return;
+      if (el.tagName === 'BUTTON' || el.getAttribute('role') === 'button') e.preventDefault();
+      onAction(act, el);
+    });
+
+    $('memberList').addEventListener('change', function (e) {
+      var el = e.target;
+      if (!el || !el.dataset) return;
+      if (el.classList.contains('dayIn')) setDay(parseInt(el.dataset.i, 10), el.value);
+      else if (el.classList.contains('amtIn')) setAmt(parseInt(el.dataset.i, 10), el.value);
+    });
+
+    $('memberNames').addEventListener('change', function (e) {
+      var el = e.target;
+      if (el.dataset.idx === undefined) return;
+      if (!isAdmin()) { toast('관리자만 이름을 바꿀 수 있어요'); render({ settings: true }); return; }
+      var idx = parseInt(el.dataset.idx, 10);
+      var nm = String(el.value || '').trim();
+      S.members[idx] = nm || ('회원 ' + (idx + 1));
+      el.value = S.members[idx];
+      render();
+      persist(DB.saveMember(idx, S.members[idx]), '이름을 저장했어요');
+    });
+
+    $('setBox').addEventListener('change', function (e) {
+      var el = e.target;
+      if (el.dataset.set) applySetting(el.dataset.set, el);
+    });
+
+    $('expForm').addEventListener('submit', submitExpense);
+    $('btnExpCancel').addEventListener('click', function (e) { e.preventDefault(); cancelEditExp(); });
+    $('fileImp').addEventListener('change', function (e) { handleFile(e.target.files && e.target.files[0]); });
+
+    $('loginForm').addEventListener('submit', doLogin);
+    $('loginModal').addEventListener('click', function (e) {
+      if (e.target === $('loginModal')) closeLogin();
+    });
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && !$('loginModal').hidden) closeLogin();
+    });
+  }
+
+  /* ---------------- 시작 ---------------- */
+
+  function init() {
+    fillSelects();
+    buildNameInputs();
+    $('expDate').value = C.todayISO();
+    $('btnExpCancel').hidden = true;
+    S.refDate = '';
+    S.refAuto = true;
+    applyData(emptyState());
+    S.loaded = false;
+    bindEvents();
+
+    DB = window.MoimBackend.create({
+      onAuth: handleAuth,
+      onData: handleRemoteData,
+      onStatus: handleStatus
+    });
+
+    render({ settings: true });
+    setStatus('connecting', DB.mode === 'demo' ? '미리보기 모드' : '불러오는 중…');
+
+    var start = DB.startAuth ? DB.startAuth() : Promise.resolve(null);
+    start.then(function () {
+      return DB.load();
+    }).then(function (data) {
+      applyData(data);
+      S.month = view().focusMonth;
+      render({ settings: true });
+      showErr('');
+      if (DB.mode === 'remote') {
+        DB.subscribe();
+        setStatus('live', '실시간 연결됨 · ' + clock());
+        if (DB.initError) showErr(DB.initError);
+      } else {
+        setStatus('', '미리보기 · 샘플 데이터');
+      }
+    }).catch(function (err) {
+      var msg = window.MoimBackend.errText(err);
+      var missing = msg.indexOf('표가 아직 없어요') >= 0;
+      S.loaded = true;
+      applyData(missing ? window.MoimBackend.demoState() : emptyState());
+      render({ settings: true });
+      setStatus('err', missing ? 'Supabase 설정이 필요해요' : '불러오지 못했어요');
+      showErr(missing ? msg + ' 지금 보이는 숫자는 샘플이에요.' : msg);
+    });
+
+    if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+      window.addEventListener('load', function () {
+        navigator.serviceWorker.register('sw.js').catch(function () {});
+      });
+    }
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+})();

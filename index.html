@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="ko" data-wide>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>모임통장 회비 관리</title>
+<meta name="description" content="8명이 함께 보고 관리자만 수정하는 모임 회비·벌금·지출 장부">
+<meta name="robots" content="noindex, nofollow">
+<meta name="theme-color" content="#1e5b49">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="회비 장부">
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="app">
+
+  <header class="hd">
+    <div>
+      <h1>회비 장부</h1>
+      <p class="sub" id="hdSub">불러오는 중…</p>
+    </div>
+    <div class="hd-acts">
+      <button class="gear sq" type="button" data-act="refresh" title="새로고침" aria-label="새로고침">↻</button>
+      <button class="gear" id="btnAdmin" type="button" data-act="login">관리자 로그인</button>
+    </div>
+  </header>
+
+  <div class="statusbar" aria-live="polite">
+    <span class="dot" id="liveDot"></span>
+    <span id="statusText">연결 중…</span>
+    <span class="grow"></span>
+    <button class="linkbtn" type="button" data-act="refresh">새로고침</button>
+  </div>
+
+  <div class="banner warn" id="cfgBanner" hidden>
+    <p class="bhead">미리보기 모드</p>
+    <p id="cfgBody" style="margin:0"></p>
+  </div>
+
+  <div class="banner err" id="errBanner" hidden></div>
+
+  <div class="banner ro" id="roBanner" hidden>
+    <span>👀 <b>보기 전용</b> — 회비·지출 수정은 관리자만 할 수 있어요.</span>
+    <button class="btn sm primary" type="button" data-act="login">관리자 로그인</button>
+  </div>
+
+  <nav class="tabs" aria-label="화면 선택">
+    <div class="seg">
+      <button type="button" data-tab="summary" class="on">요약</button>
+      <button type="button" data-tab="monthly">월별 회비</button>
+      <button type="button" data-tab="expenses">지출</button>
+    </div>
+  </nav>
+
+  <main>
+
+    <!-- ===== 요약 ===== -->
+    <section id="pane-summary">
+      <div class="hero">
+        <div class="stamp" aria-hidden="true">會費</div>
+        <div class="hk">현재 잔액</div>
+        <div class="hv"><span id="balanceNum">0</span><span class="u">원</span></div>
+        <div class="hs" id="balanceSub"></div>
+      </div>
+
+      <div class="stats" id="stats"></div>
+
+      <div class="sec" id="firstHint" hidden>
+        <div class="note">처음이시면 <b>설정</b>에서 명단 이름을 먼저 바꾸고, <b>월별 회비</b>에서 입금일을 넣어 보세요. 이월 잔액과 벌금이 자동으로 계산됩니다.</div>
+      </div>
+
+      <div class="sec">
+        <div class="sec-h"><h2 id="unpaidTitle">미납</h2><span class="r" id="unpaidRight"></span></div>
+        <div class="card unpaid-box" id="unpaidBox"></div>
+      </div>
+
+      <div class="sec">
+        <div class="sec-h"><h2>월별 정산</h2><span class="r">전월 이월 + 수입 − 지출</span></div>
+        <div class="ledger lmobile" id="ledgerMobile"></div>
+        <div class="ltable-wrap">
+          <table class="led">
+            <thead>
+              <tr><th>월</th><th>전월 이월</th><th>회비</th><th>벌금</th><th>지출</th><th>월말 잔액</th><th>미납</th><th>미납액</th></tr>
+            </thead>
+            <tbody id="ledgerWide"></tbody>
+            <tfoot id="ledgerFoot"></tfoot>
+          </table>
+        </div>
+      </div>
+
+      <div class="sec">
+        <details class="card box" id="setBox">
+          <summary>기본 설정 · 명단</summary>
+          <div class="set-grid">
+            <label class="f"><span>기준 연도</span><input type="number" id="inYear" data-set="year" inputmode="numeric" min="1900" max="2100"></label>
+            <label class="f"><span>집계 시작 월</span><select id="inStart" data-set="start"></select></label>
+            <label class="f"><span>기초 이월 금액</span><input type="text" id="inCarry" data-set="carry" inputmode="numeric" autocomplete="off"></label>
+            <label class="f"><span>월 회비</span><input type="text" id="inFee" data-set="fee" inputmode="numeric" autocomplete="off"></label>
+            <label class="f"><span>벌금 1단위</span><input type="text" id="inUnit" data-set="unit" inputmode="numeric" autocomplete="off"></label>
+            <div class="f">
+              <span>기준일 (비우면 오늘)</span>
+              <div class="dwrap"><input type="date" id="inRef" data-set="ref"><button class="btn sm" type="button" id="refToday" data-act="refToday">오늘로</button></div>
+            </div>
+          </div>
+          <p class="set-note">시작 월보다 앞선 달은 집계에서 빠집니다. 기준일을 비워 두면 오늘 날짜로 벌금이 자동으로 쌓이고, 날짜를 넣으면 그날 기준으로 미리 볼 수 있어요. 해가 바뀌면 작년 12월 잔액을 ‘기초 이월 금액’에 넣어 주세요.</p>
+          <div class="names" id="memberNames"></div>
+          <p class="set-note">이름은 여기서 고치면 모든 화면과 함께 보는 사람 화면에 바로 반영됩니다.</p>
+          <p class="set-note ro-note" id="setLockNote" hidden>🔒 설정·명단 수정은 관리자 로그인 후에 할 수 있어요. 지금 화면은 보기 전용입니다.</p>
+          <div class="data-row">
+            <button class="btn sm" type="button" data-act="json">JSON 백업</button>
+            <label class="btn sm" id="fileImpLabel">JSON 불러오기<input type="file" id="fileImp" accept=".json,application/json" hidden></label>
+            <button class="btn sm" type="button" data-act="csv1">정산 CSV</button>
+            <button class="btn sm" type="button" data-act="csv2">납부 CSV</button>
+            <button class="btn sm" type="button" data-act="csv3">지출 CSV</button>
+            <button class="btn sm danger" type="button" data-act="wipe">전체 지우기</button>
+          </div>
+          <p class="data-note">백업 파일(JSON)은 다른 폰이나 브라우저에서 그대로 불러올 수 있어요. CSV는 엑셀에서 열립니다. 내보내기·복사는 누구나, 복원·전체 지우기는 관리자만 됩니다.</p>
+          <div class="note warn" id="impBox" hidden>
+            <p id="impMsg" style="margin:0 0 9px"></p>
+            <div class="row">
+              <button class="btn sm primary" type="button" data-act="impok">불러오기</button>
+              <button class="btn sm" type="button" data-act="impcancel">취소</button>
+            </div>
+          </div>
+          <div class="note warn" id="wipeBox" hidden style="margin-bottom:13px">
+            <p style="margin:0 0 9px">모든 명단·납부·지출 기록을 지웁니다. 함께 보는 사람 화면에서도 사라지고 되돌릴 수 없어요. 지금 JSON 백업을 먼저 받아 두세요.</p>
+            <div class="row">
+              <button class="btn sm danger" type="button" data-act="wipeok">정말 지우기</button>
+              <button class="btn sm" type="button" data-act="wipecancel">취소</button>
+            </div>
+          </div>
+        </details>
+      </div>
+    </section>
+
+    <!-- ===== 월별 회비 ===== -->
+    <section id="pane-monthly" hidden>
+      <div class="chips" id="monthChips"></div>
+      <div class="note" id="monthNote" hidden></div>
+      <div class="stats" id="monthStrip"></div>
+      <div class="card" id="monthCard" style="margin-top:9px">
+        <div class="mhead"><span>이름</span><span>입금일</span><span>회비</span><span>벌금</span><span>납부 합계</span><span>상태</span></div>
+        <div id="memberList"></div>
+      </div>
+      <div class="note ro-note" id="roHintMonthly" hidden>🔒 입금일·입금액은 관리자만 고칠 수 있어요.</div>
+
+      <div class="sec">
+        <div class="sec-h"><h2>단톡방 공지</h2><span class="r">자동 작성</span></div>
+        <div class="card pad">
+          <pre class="notice" id="noticeText"></pre>
+          <div class="row" style="margin-top:9px">
+            <button class="btn primary sm" type="button" data-act="copy">공지 복사</button>
+            <span class="r" style="font-size:11.5px;color:var(--ink3)">복사해서 단톡방에 붙여넣으세요</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===== 지출 ===== -->
+    <section id="pane-expenses" hidden>
+      <div class="card" id="expFormCard" hidden>
+        <form class="exp-form" id="expForm" novalidate>
+          <div class="full" style="font-size:13px;font-weight:700;color:var(--ink2)" id="expFormTitle">지출 추가</div>
+          <label class="f"><span>날짜</span><input type="date" id="expDate"></label>
+          <label class="f"><span>금액</span><input type="number" id="expAmount" inputmode="numeric" step="1000" min="0" placeholder="0"></label>
+          <label class="f wide"><span>사용 내용</span><input type="text" id="expDesc" maxlength="40" placeholder="예: 고기·숯 구입"></label>
+          <label class="f"><span>결제수단</span><select id="expMethod">
+            <option value="계좌이체">계좌이체</option>
+            <option value="카드">카드</option>
+            <option value="현금">현금</option>
+            <option value="기타">기타</option>
+          </select></label>
+          <label class="f"><span>비고·영수증</span><input type="text" id="expMemo" maxlength="40" placeholder="선택"></label>
+          <div class="full row">
+            <button class="btn primary" type="submit" id="btnExpSave">추가하기</button>
+            <button class="btn" type="button" id="btnExpCancel">취소</button>
+          </div>
+        </form>
+      </div>
+
+      <div class="note ro-note" id="expLockNote">🔒 지출 추가·수정·삭제는 관리자만 할 수 있어요. 위쪽 <b>관리자 로그인</b> 후 이용해 주세요.</div>
+
+      <div class="sec">
+        <div class="sec-h"><h2>지출 내역</h2><span class="r" id="expSum"></span></div>
+        <div class="chips" id="expFilter"></div>
+        <div class="note warn" id="expNote" hidden></div>
+        <div class="card" id="expList" style="margin-top:9px"></div>
+      </div>
+    </section>
+
+  </main>
+</div>
+
+<!-- ===== 관리자 로그인 ===== -->
+<div class="modal" id="loginModal" hidden>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="loginTitle">
+    <h2 id="loginTitle">관리자 로그인</h2>
+    <p class="modal-sub">로그인하면 입금일·지출·설정을 고칠 수 있고, 바꾼 내용은 함께 보는 모든 화면에 바로 나타납니다.</p>
+    <form id="loginForm" novalidate>
+      <label class="f"><span>이메일</span><input type="email" id="loginEmail" autocomplete="username" inputmode="email" placeholder="admin@example.com"></label>
+      <label class="f"><span>비밀번호</span><input type="password" id="loginPass" autocomplete="current-password"></label>
+      <div class="note warn" id="loginErr" hidden></div>
+      <div class="row">
+        <button class="btn primary" type="submit" id="loginSubmit">로그인</button>
+        <button class="btn" type="button" data-act="loginclose">닫기</button>
+      </div>
+    </form>
+    <p class="modal-note" id="loginNote">회원가입은 없어요. 계정은 Supabase 대시보드 → Authentication → Users → Add user 에서 만듭니다.</p>
+  </div>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<noscript><div class="note warn" style="margin:20px">이 장부는 자바스크립트가 필요해요. 브라우저 설정에서 자바스크립트를 켜 주세요.</div></noscript>
+
+<script src="vendor/supabase-js-2.120.0.js"></script>
+<script src="config.js"></script>
+<script src="core.js"></script>
+<script src="store.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
