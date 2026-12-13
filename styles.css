@@ -440,3 +440,50 @@ p.set-note.ro-note { padding: 0 13px 12px; color: var(--ink3); }
 .modal-card .note { margin-top: 10px; }
 .modal-note { margin: 12px 0 0; font-size: 11px; color: var(--ink3); line-height: 1.55; }
 body.modal-open { overflow: hidden; }
+
+/* ============================================================
+   카뱅 내역 불러오기 (관리자 전용)
+   ============================================================ */
+
+.kakao-top {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin: 2px 0 8px;
+}
+.kakao-top-note { font-size: 11px; color: var(--ink3); line-height: 1.45; min-width: 0; }
+.kakao-panel { margin-bottom: 9px; scroll-margin-top: 62px; }
+.kakao-panel .sec-h { margin: 0 0 8px; }
+.kakao-panel .hint { font-size: 11.5px; color: var(--ink2); margin: 8px 0 0; line-height: 1.5; }
+#kakaoText { min-height: 92px; resize: vertical; font-family: var(--mono); font-size: 12.5px; line-height: 1.6; }
+.kakao-sum {
+  font-size: 11.5px; color: var(--ink2); font-family: var(--mono);
+  padding: 9px 0 2px; border-top: 1px dashed var(--line); margin-top: 11px;
+}
+.kakao-sum b { color: var(--ink); font-weight: 700; }
+.kakao-sh {
+  font-size: 10.5px; font-weight: 700; color: var(--ink3); letter-spacing: .05em;
+  margin: 9px 0 4px;
+}
+.kakao-list { display: flex; flex-direction: column; gap: 5px; }
+.krow {
+  display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px; align-items: start;
+  border: 1px solid var(--line); border-radius: 10px; padding: 8px 9px; background: var(--field);
+}
+.krow.off { opacity: .52; }
+.krow .kc { display: flex; align-items: center; padding-top: 2px; }
+.krow .kc input { width: 17px; height: 17px; min-width: 17px; accent-color: var(--brand); }
+.krow .km { min-width: 0; }
+.krow .k1 { display: flex; align-items: baseline; gap: 8px; }
+.krow .kname { font-size: 13px; font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.krow .kamt { margin-left: auto; font-family: var(--mono); font-size: 13px; font-weight: 700; white-space: nowrap; }
+.krow .kamt.out { color: var(--stamp); }
+.krow .k2 { font-size: 11px; color: var(--ink2); font-family: var(--mono); margin-top: 2px; line-height: 1.5; }
+.krow .k2 .chip { font-family: var(--sans); margin-left: 3px; }
+.krow .kf { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1.15fr) 62px; gap: 5px; margin-top: 6px; }
+.krow .kf select, .krow .kf input { font-size: 12px; padding: 5px 7px; border-radius: 7px; }
+.krow .kf select { padding-right: 22px; background-position: calc(100% - 12px) 51%, calc(100% - 8px) 51%; }
+.krow .kf2 { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }
+.kakao-note { font-size: 11px; color: var(--ink3); line-height: 1.45; flex: 1 1 150px; min-width: 0; }
+@media (min-width: 760px) {
+  .kakao-list { gap: 6px; }
+  .krow .kf { grid-template-columns: 170px 150px 76px; }
+}

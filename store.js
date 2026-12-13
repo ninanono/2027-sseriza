@@ -196,6 +196,27 @@
       return client.from(T.expenses).delete().eq('id', String(id)).then(check);
     }
 
+    /* 카뱅 내역에서 고른 여러 건을 차례로 저장 (한 건이라도 실패하면 거기서 멈춘다) */
+    function savePayments(list) {
+      var no = needAdmin(); if (no) return no;
+      var rows = list || [];
+      if (!rows.length) return Promise.resolve(null);
+      return rows.reduce(function (p, x) {
+        return p.then(function () {
+          return savePayment(x.year, x.month, x.memberIdx, x.pay);
+        });
+      }, Promise.resolve(null));
+    }
+
+    function addExpenses(list) {
+      var no = needAdmin(); if (no) return no;
+      var rows = list || [];
+      if (!rows.length) return Promise.resolve(null);
+      return rows.reduce(function (p, x) {
+        return p.then(function () { return saveExpense(x); });
+      }, Promise.resolve(null));
+    }
+
     /* 백업 복원 · 전체 지우기: 서버 기록을 통째로 바꾼다 */
     function replaceAll(state) {
       var no = needAdmin(); if (no) return no;
@@ -304,6 +325,8 @@
       savePayment: savePayment,
       saveExpense: saveExpense,
       deleteExpense: deleteExpense,
+      savePayments: savePayments,
+      addExpenses: addExpenses,
       replaceAll: replaceAll,
       subscribe: subscribe,
       unsubscribe: unsubscribe,
@@ -351,6 +374,8 @@
       savePayment: readOnly,
       saveExpense: readOnly,
       deleteExpense: readOnly,
+      savePayments: readOnly,
+      addExpenses: readOnly,
       replaceAll: readOnly,
       subscribe: function () {},
       unsubscribe: function () {},

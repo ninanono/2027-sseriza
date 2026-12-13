@@ -455,10 +455,499 @@
     return out;
   }
 
+  /* ============================================================
+     카카오뱅크 거래내역 불러오기 계열 — 파싱 · 회원 매칭
+     붙여넣은 글 / CSV · TSV 파일(EUC-KR 포함)에서 날짜 · 금액 ·
+     입출금 · 거래 내용을 뽑아 회비 납부와 지출 반영 후보를 만든다.
+     화면 · 저장과 무관한 순수 함수만 둔다.
+     ============================================================ */
+
+  var KAKAO_MAX = 600;
+
+  /* 파일 바이트 → 글자 (UTF-8 우선, 안 되면 EUC-KR/CP949) */
+  function decodeKakaoBytes(bytes) {
+    var out = { text: '', encoding: 'utf-8' };
+    if (!bytes || !bytes.length) return out;
+    var buf = bytes;
+    if (buf.length >= 3 && buf[0] === 0xEF && buf[1] === 0xBB && buf[2] === 0xBF) {
+      buf = buf.subarray ? buf.subarray(3) : buf.slice(3);
+    }
+    try {
+      out.text = new TextDecoder('utf-8', { fatal: true }).decode(buf);
+      out.encoding = 'utf-8';
+      return out;
+    } catch (e) { /* UTF-8 이 아니다 */ }
+    try {
+      out.text = new TextDecoder('euc-kr').decode(buf);
+      out.encoding = 'euc-kr';
+      return out;
+    } catch (e2) { /* 엔진이 euc-kr 을 모르면 아래로 */ }
+    out.text = new TextDecoder('utf-8').decode(buf);
+    out.encoding = 'utf-8';
+    return out;
+  }
+
+  /* 날짜 하나: 2027.01.05 / 2027-01-05 / 2027/01/05 / 2027.01.05 14:23:10
+     27.01.05 / 01.05 / 01/05 / 01.05 14:23 / 2027년 1월 5일 / 20270105 */
+  function parseKakaoDate(input) {
+    if (input === null || input === undefined) return null;
+    var t = String(input).replace(/\u00a0/g, ' ').trim();
+    if (!t || !/\d/.test(t)) return null;
+
+    var h = null, mi = null;
+    var tm = /(\d{1,2}):(\d{2})(?::(\d{2}))?/.exec(t);
+    if (tm) {
+      h = +tm[1];
+      mi = +tm[2];
+      if (h > 23 || mi > 59) { h = null; mi = null; }
+      t = t.replace(/\d{1,2}:\d{2}(?::\d{2})?/, ' ');
+    }
+    var body = t.replace(/\uB144|\uC6D4/g, '.').replace(/\uC77C/g, ' ')
+      .replace(/[^0-9.\-\/]/g, '')
+      .replace(/\s*([.\-\/])\s*/g, '$1');
+    if (!body) return null;
+
+    var y = null, m = null, d = null, mm;
+    mm = /^(\d{4})[.\-\/](\d{1,2})[.\-\/](\d{1,2})$/.exec(body);
+    if (mm) { y = +mm[1]; m = +mm[2]; d = +mm[3]; }
+    if (!mm) {
+      mm = /^(\d{2})[.\-\/](\d{1,2})[.\-\/](\d{1,2})$/.exec(body);
+      if (mm) { y = (+mm[1]) < 70 ? 2000 + (+mm[1]) : 1900 + (+mm[1]); m = +mm[2]; d = +mm[3]; }
+    }
+    if (!mm) {
+      mm = /^(\d{1,2})[.\-\/](\d{1,2})$/.exec(body);
+      if (mm) { m = +mm[1]; d = +mm[2]; }
+    }
+    if (!mm) {
+      mm = /^(\d{4})(\d{2})(\d{2})$/.exec(body);
+      if (mm) { y = +mm[1]; m = +mm[2]; d = +mm[3]; }
+    }
+    if (!mm) return null;
+    if (!(m >= 1 && m <= 12) || !(d >= 1 && d <= 31)) return null;
+    if (y !== null && d > daysInMonth(y, m)) return null;
+    return { y: y, m: m, d: d, h: h, mi: mi, hasYear: y !== null };
+  }
+
+  /* 금액 하나: 20,000 / +20,000원 / -35,000원 / 입금 20,000 / 출금 35,000 / (35,000) */
+  function parseKakaoAmount(input) {
+    if (input === null || input === undefined) return null;
+    var t = String(input).replace(/\u00a0/g, ' ').trim();
+    if (!t || !/\d/.test(t)) return null;
+    if (/^\d{1,2}:\d{2}(:\d{2})?$/.test(t)) return null;          /* 시각 */
+    if (/^\d{1,4}\s*[.\-\/]\s*\d{1,2}(\s*[.\-\/]\s*\d{1,2})?(\s+\d{1,2}:\d{2}(:\d{2})?)?$/.test(t)) return null;  /* 날짜 */
+    var m = /(\d[\d,]*(?:\.\d+)?)(\s*\uC6D0)?/.exec(t);
+    if (!m) return null;
+    var raw = m[1];
+    var amount = Math.round(Number(String(raw).replace(/,/g, '')));
+    if (!isFinite(amount)) return null;
+
+    var dir = null;
+    if (/\uC785\uAE08|\uBC1B\uC74C|\uBC1B\uC740|\uB354\uD574|\uB4E4\uC5B4\uC628/.test(t)) dir = 'in';
+    else if (/\uCD9C\uAE08|\uBCF4\uB0C4|\uBCF4\uB0B8|\uC9C0\uCD9C|\uACB0\uC81C|\uC778\uCD9C|\uB098\uAC04/.test(t)) dir = 'out';
+
+    var at = t.indexOf(raw);
+    var pre = at > 0 ? t.slice(0, at) : '';
+    var post = t.slice(at + raw.length);
+    var sign = null;
+    if (/[-\u2212]\s*$/.test(pre)) sign = 'out';
+    else if (/\+\s*$/.test(pre)) sign = 'in';
+    else if (/\(\s*$/.test(pre) && /\)\s*$/.test(post)) sign = 'out';
+    if (!dir && sign) dir = sign;
+
+    return { amount: amount, dir: dir, sign: !!sign, hasWon: !!m[2] };
+  }
+
+  /* 금액 칸으로 볼 만한가 (설명 속 숫자·순번·시각을 걸러낸다) */
+  function looksAmountCell(cell) {
+    var t = String(cell === null || cell === undefined ? '' : cell).trim();
+    if (!t || !/\d/.test(t)) return false;
+    if (/^\d{1,2}:\d{2}(:\d{2})?$/.test(t)) return false;
+    if (/^\d{1,4}\s*[.\-\/]\s*\d{1,2}(\s*[.\-\/]\s*\d{1,2})?$/.test(t)) return false;
+    if (/\uC6D0/.test(t)) return true;
+    if (/\uC785\uAE08|\uCD9C\uAE08|\uBC1B\uC74C|\uBCF4\uB0C4|\uC9C0\uCD9C/.test(t) && /\d/.test(t.replace(/[^\d]/g, ''))) return true;
+    if (/^[+\-\u2212]?\s*\d{1,3}(,\d{3})+(\.\d+)?\s*\uC6D0?$/.test(t)) return true;
+    if (/^\d{4,}$/.test(t)) return true;
+    return false;
+  }
+
+  function splitDelimited(line, delim) {
+    if (!delim) return line.split(/[\s]+/).filter(function (s) { return s !== ''; });
+    var out = [], cur = '', q = false;
+    for (var i = 0; i < line.length; i++) {
+      var ch = line.charAt(i);
+      if (q) {
+        if (ch === '"') {
+          if (line.charAt(i + 1) === '"') { cur += '"'; i++; } else q = false;
+        } else cur += ch;
+      } else if (ch === '"') q = true;
+      else if (ch === delim) { out.push(cur); cur = ''; }
+      else cur += ch;
+    }
+    out.push(cur);
+    return out.map(function (s) { return s.trim(); });
+  }
+
+  /* 숫자 사이 쉼표(20,000)는 구분자가 아니다 */
+  function delimCount(line, d) {
+    var s = line.replace(/(\d),(?=\d{3}(\D|$))/g, '$1');
+    return s.split(d).length - 1;
+  }
+
+  function detectDelimiter(lines) {
+    var cands = ['\t', ',', ';', '|'], best = '', bestCount = 0;
+    var n = Math.min(lines.length, 20);
+    for (var c = 0; c < cands.length; c++) {
+      var d = cands[c], hits = 0, total = 0;
+      for (var i = 0; i < n; i++) {
+        var k = delimCount(lines[i], d);
+        if (k > 0) hits++;
+        total += k;
+      }
+      if (hits >= Math.ceil(n * 0.6) && total > bestCount) { best = d; bestCount = total; }
+    }
+    return best;
+  }
+
+  /* 머리글 줄에서 칸 역할 찾기 */
+  function kakaoHeaderMap(cells) {
+    var map = { date: -1, in: -1, out: -1, amount: -1, dir: -1, balance: -1, desc: [] };
+    for (var i = 0; i < cells.length; i++) {
+      var k = String(cells[i] || '').replace(/\s+/g, '');
+      if (!k) continue;
+      if (map.date < 0 && /\uAC70\uB798\uC77C\uC2DC|\uAC70\uB798\uC77C\uC790?|\uC77C\uC2DC|\uB0A0\uC9DC|\uC77C\uC790|\uAC70\uB798\uC2DC\uAC04/.test(k)) map.date = i;
+      else if (map.in < 0 && /\uC785\uAE08\uC561/.test(k)) map.in = i;
+      else if (map.out < 0 && /\uCD9C\uAE08\uC561/.test(k)) map.out = i;
+      else if (map.amount < 0 && /\uAC70\uB798\uAE08\uC561|\uAC70\uB798\uC561|\uAE08\uC561|\uC2B9\uC778\uAE08\uC561/.test(k)) map.amount = i;
+      else if (map.dir < 0 && /^(\uAD6C\uBD84|\uAC70\uB798\uAD6C\uBD84|\uC785\uCD9C\uAE08\uAD6C\uBD84|\uC720\uD615|\uC885\uB958)$/.test(k)) map.dir = i;
+      else if (map.balance < 0 && /\uC794\uC561/.test(k)) map.balance = i;
+      else map.desc.push(i);
+    }
+    return map;
+  }
+
+  function kakaoHasHeader(map) {
+    return map.date >= 0 && (map.amount >= 0 || map.in >= 0 || map.out >= 0);
+  }
+
+  function isoOfDate(d, fallbackYear) {
+    if (!d) return '';
+    var y = d.y === null || d.y === undefined ? fallbackYear : d.y;
+    var yy = parseInt(y, 10);
+    if (!isFinite(yy) || yy < 1900) return '';
+    return yy + '-' + pad2(d.m) + '-' + pad2(d.d);
+  }
+
+  /* 칸 묶음 하나 → 거래 한 건 */
+  function kakaoRowFromCells(cells, year) {
+    var out = {
+      date: '', time: '', desc: '', amount: null, dir: '',
+      hasDate: false, hasAmount: false, days: null, cells: cells
+    };
+    var dateIdx = -1, dateVal = null, timeIdx = -1;
+    for (var i = 0; i < cells.length; i++) {
+      var d = parseKakaoDate(cells[i]);
+      if (d) { dateVal = d; dateIdx = i; break; }
+    }
+    if (dateVal) {
+      out.days = dateVal;
+      out.date = isoOfDate(dateVal, year);
+      out.hasDate = !!out.date;
+      if (dateVal.h !== null && dateVal.h !== undefined) {
+        out.time = pad2(dateVal.h) + ':' + pad2(dateVal.mi || 0);
+      }
+    }
+    for (var j = 0; j < cells.length; j++) {
+      if (j === dateIdx) continue;
+      if (/^\d{1,2}:\d{2}(:\d{2})?$/.test(cells[j])) {
+        if (timeIdx < 0) { timeIdx = j; if (!out.time) out.time = cells[j].slice(0, 5); }
+      }
+    }
+
+    var cands = [];
+    for (var k = 0; k < cells.length; k++) {
+      if (k === dateIdx || k === timeIdx || !looksAmountCell(cells[k])) continue;
+      var a = parseKakaoAmount(cells[k]);
+      if (!a || !(a.amount > 0)) continue;
+      var score = (a.dir ? 4 : 0) + (a.sign ? 3 : 0) + (a.hasWon ? 2 : 0);
+      cands.push({ i: k, a: a, score: score });
+    }
+    cands.sort(function (x, y) { return (y.score - x.score) || (x.i - y.i); });
+    var pick = cands.length ? cands[0] : null;
+    var amtIdx = pick ? pick.i : -1;
+    if (pick) {
+      out.amount = pick.a.amount;
+      out.dir = pick.a.dir || '';
+      out.hasAmount = true;
+    }
+
+    var lineDir = '';
+    for (var s = 0; s < cells.length; s++) {
+      if (s === dateIdx || s === timeIdx) continue;
+      var t = cells[s];
+      if (!t) continue;
+      if (/(\uC785\uAE08|\uBC1B\uC74C|\uBC1B\uC740)/.test(t) && !/\d/.test(t)) lineDir = lineDir || 'in';
+      else if (/(\uCD9C\uAE08|\uBCF4\uB0C4|\uBCF4\uB0B8|\uC9C0\uCD9C)/.test(t) && !/\d/.test(t)) lineDir = lineDir || 'out';
+    }
+    if (!out.dir && lineDir) out.dir = lineDir;
+
+    var parts = [];
+    for (var p = 0; p < cells.length; p++) {
+      if (p === dateIdx || p === amtIdx || p === timeIdx) continue;
+      var c = String(cells[p] || '').trim();
+      if (!c) continue;
+      if (/^[+\-\u2212]?\d[\d,]*(?:\.\d+)?\s*\uC6D0?$/.test(c) && !/\uC6D0/.test(c)) continue;  /* 잔액 같은 숫자 칸 */
+      if (/^(\uC785\uAE08|\uCD9C\uAE08|\uC785\uAE08\uC561|\uCD9C\uAE08\uC561|\uBC1B\uC74C|\uBCF4\uB0C4)$/.test(c)) continue;
+      parts.push(c);
+    }
+    out.desc = parts.join(' ').replace(/\s+/g, ' ').trim();
+    return out;
+  }
+
+  /* 붙여넣은 글 / 파일 내용 → 거래 목록 */
+  function parseKakaoText(input, opts) {
+    opts = opts || {};
+    var text = input === null || input === undefined ? '' : String(input);
+    if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+    text = text.replace(/\r\n?/g, '\n');
+    var res = { format: 'line', encoding: opts.encoding || 'utf-8', rows: [], notes: [], skipped: 0, header: null };
+
+    var raw = [], lines = text.split('\n');
+    for (var i = 0; i < lines.length; i++) {
+      var L = lines[i].trim();
+      if (!L) continue;
+      raw.push(L);
+      if (raw.length >= KAKAO_MAX) break;
+    }
+    if (!raw.length) { res.notes.push('\uB0B4\uC5ED\uC774 \uBE44\uC5B4 \uC788\uC5B4\uC694'); return res; }
+
+    var year = parseInt(opts.year, 10);
+    if (!isFinite(year) || year < 1900) year = (new Date()).getFullYear();
+
+    var delim = detectDelimiter(raw);
+    res.format = delim === '\t' ? 'tsv' : delim ? 'csv' : 'line';
+
+    var map = null, start = 0;
+    if (delim) {
+      var head = splitDelimited(raw[0], delim);
+      var hm = kakaoHeaderMap(head);
+      if (kakaoHasHeader(hm)) { map = hm; start = 1; res.header = head; }
+    }
+
+    for (var r = start; r < raw.length; r++) {
+      var cells = splitDelimited(raw[r], delim);
+      var g = kakaoRowFromCells(cells, year);
+      var row = {
+        k: res.rows.length, raw: raw[r], date: g.date, time: g.time, desc: g.desc,
+        amount: g.amount, dir: g.dir, hasDate: g.hasDate, dirGuessed: false
+      };
+      if (map) {
+        if (map.date >= 0) {
+          var dd = parseKakaoDate(cells[map.date]);
+          if (dd) {
+            var iso = isoOfDate(dd, year);
+            if (iso) { row.date = iso; row.hasDate = true; }
+            if (dd.h !== null && dd.h !== undefined) row.time = pad2(dd.h) + ':' + pad2(dd.mi || 0);
+          }
+        }
+        var inCell = map.in >= 0 ? cells[map.in] : '';
+        var outCell = map.out >= 0 ? cells[map.out] : '';
+        var inA = inCell && /\d/.test(inCell) ? parseKakaoAmount(inCell) : null;
+        var outA = outCell && /\d/.test(outCell) ? parseKakaoAmount(outCell) : null;
+        if (inA && inA.amount > 0) { row.amount = inA.amount; row.dir = 'in'; }
+        else if (outA && outA.amount > 0) { row.amount = outA.amount; row.dir = 'out'; }
+        else if (map.amount >= 0 && /\d/.test(cells[map.amount] || '')) {
+          var am = parseKakaoAmount(cells[map.amount]);
+          if (am && am.amount > 0) row.amount = am.amount;
+          if (am && am.dir) row.dir = am.dir;
+        }
+        if (map.dir >= 0) {
+          var dv = String(cells[map.dir] || '');
+          if (/\uC785\uAE08|\uBC1B\uC74C|\uBC1B\uC740/.test(dv)) row.dir = 'in';
+          else if (/\uCD9C\uAE08|\uBCF4\uB0C4|\uBCF4\uB0B8|\uC9C0\uCD9C/.test(dv)) row.dir = 'out';
+        }
+        if (!row.dir) row.dir = g.dir;
+        if (map.desc.length) {
+          var dparts = [];
+          for (var q = 0; q < map.desc.length; q++) {
+            var cc = String(cells[map.desc[q]] || '').trim();
+            if (cc) dparts.push(cc);
+          }
+          var dtext = dparts.join(' ').replace(/\s+/g, ' ').trim();
+          if (dtext) row.desc = dtext;
+        }
+      }
+      if (row.amount === null || row.amount === undefined || !(row.amount > 0)) {
+        res.skipped++;
+        continue;
+      }
+      res.rows.push(row);
+    }
+
+    if (!res.rows.length) res.notes.push('\uAC70\uB798 \uB0B4\uC5ED\uC744 \uCC3E\uC9C0 \uBABB\uD588\uC5B4\uC694. \uB0A0\uC9DC\uC640 \uAE08\uC561\uC774 \uD568\uAED8 \uC788\uB294 \uAE00\uC744 \uBD99\uC5EC\uB123\uC73C\uC138\uC694.');
+    else if (res.skipped) res.notes.push(res.skipped + '\uC904\uC740 \uB0A0\uC9DC \uB098 \uAE08\uC561\uC774 \uC5C6\uC5B4 \uAC74\uB108\uB6C0\uC2B5\uB2C8\uB2E4.');
+    return res;
+  }
+
+  /* 거래 내용에서 회원 찾기 (공백 무시 · 부분 포함: 홍길동(회비), 1월홍길동) */
+  function kakaoMatchMember(text, members) {
+    var hay = String(text === null || text === undefined ? '' : text).replace(/\s+/g, '').toLowerCase();
+    if (!hay) return null;
+    var best = null;
+    for (var i = 0; i < (members || []).length; i++) {
+      var nm = String(members[i] === null || members[i] === undefined ? '' : members[i]).replace(/\s+/g, '').toLowerCase();
+      if (!nm) continue;
+      var hit = nm.length <= 1 ? (hay === nm) : (hay.indexOf(nm) >= 0);
+      if (hit && (!best || nm.length > best.len)) best = { index: i, len: nm.length };
+    }
+    return best ? best.index : null;
+  }
+
+  /* 그 달 그 사람이 내야 할 회비 + 벌금 */
+  function kakaoDueTotal(opts, day) {
+    opts = opts || {};
+    var fee = num(opts.fee, 20000);
+    var unit = num(opts.unit, 10000);
+    return fee + penaltyUnits(day, 0) * unit;
+  }
+
+  /* 반영 후보 한 건의 기준값(회비+벌금, 차액, 중복 여부) 다시 계산 */
+  function kakaoRecalc(item, opts) {
+    if (!item || item.kind !== 'payment') return item;
+    opts = opts || {};
+    var day = Math.round(num(item.day, 0));
+    var expected = kakaoDueTotal(opts, day);
+    var amount = Math.round(num(item.amount, 0));
+    item.expected = expected;
+    item.diff = amount - expected;
+    item.mode = item.diff === 0 ? 'exact' : 'manual';
+    item.month = Math.round(num(item.month, 0));
+    item.year = Math.round(num(item.year, 0));
+    var startMonth = clampMonth(opts.startMonth, 1);
+    item.beforeStart = item.month >= 1 && item.month < startMonth;
+    var dup = false;
+    if (item.memberIdx !== null && item.memberIdx !== undefined && item.memberIdx >= 0) {
+      var cur = (opts.payments || {})[payKey(item.year, item.month, item.memberIdx)];
+      dup = !!(cur && ((cur.d !== null && cur.d !== undefined && cur.d !== '') ||
+                       (cur.a !== null && cur.a !== undefined && cur.a !== '')));
+    }
+    item.duplicate = dup;
+    return item;
+  }
+
+  /* 파싱 결과 → 화면 미리보기 · 반영 후보 목록 */
+  function kakaoPlan(parsed, opts) {
+    opts = opts || {};
+    var members = opts.members || [];
+    var rows = (parsed && parsed.rows) || [];
+    var today = parseISO(opts.today) || parseISO(todayISO());
+    var todayIso = today.y + '-' + pad2(today.m) + '-' + pad2(today.d);
+    var items = [], skipped = [];
+    var seen = {};
+
+    for (var n = 0; n < rows.length; n++) {
+      var r = rows[n];
+      var amount = Math.round(num(r.amount, 0));
+      if (!(amount > 0)) { skipped.push({ raw: r.raw, why: '\uAE08\uC561 \uC5C6\uC74C' }); continue; }
+      var d = parseISO(r.date);
+      var dateIso = d ? r.date : todayIso;
+      var y = d ? d.y : today.y;
+      var mo = d ? d.m : today.m;
+      var day = d ? d.d : today.d;
+      var dir = r.dir || '';
+
+      if (dir === 'out') {
+        items.push({
+          kind: 'expense', k: items.length, checked: false, date: dateIso,
+          desc: r.desc || '카뱅 출금', amount: amount, method: '계좌이체',
+          memo: '카뱅 내역', raw: r.raw
+        });
+        continue;
+      }
+
+      var idx = kakaoMatchMember(r.desc, members);
+      var item = {
+        kind: 'payment', k: items.length, checked: false, raw: r.raw,
+        date: dateIso, time: r.time || '', desc: r.desc || '',
+        year: y, month: mo, day: day, amount: amount, memberIdx: idx,
+        expected: 0, diff: 0, mode: 'exact', duplicate: false, beforeStart: false,
+        guessed: dir !== 'in', noDate: !r.hasDate
+      };
+      kakaoRecalc(item, opts);
+      item.checked = idx !== null && !item.duplicate && !item.beforeStart && !item.noDate;
+      if (idx !== null) {
+        var key = payKey(y, mo, idx);
+        if (seen[key]) { item.sameMonth = true; item.checked = false; }
+        seen[key] = true;
+      }
+      items.push(item);
+    }
+    return { items: items, skipped: skipped };
+  }
+
+  /* 후보 → 저장할 값 (정확히 일치하면 actual_amount 는 비운다) */
+  function kakaoItemPatch(item) {
+    if (!item || item.kind !== 'payment') return null;
+    if (item.memberIdx === null || item.memberIdx === undefined || item.memberIdx < 0) return null;
+    var month = Math.round(num(item.month, 0));
+    var year = Math.round(num(item.year, 0));
+    var day = Math.round(num(item.day, 0));
+    if (!(month >= 1 && month <= 12) || !(year >= 1900) || !(day >= 1 && day <= 31)) return null;
+    var amount = Math.round(num(item.amount, 0));
+    var expected = Math.round(num(item.expected, 0));
+    return {
+      year: year, month: month, memberIdx: Math.round(num(item.memberIdx, 0)),
+      pay: { d: day, a: amount === expected ? null : amount }
+    };
+  }
+
+  function kakaoSummary(items) {
+    var out = {
+      payCount: 0, paySum: 0, exact: 0, manual: 0,
+      expCount: 0, expSum: 0, selected: 0, unmatched: 0, duplicates: 0, beforeStart: 0
+    };
+    (items || []).forEach(function (it) {
+      if (it.kind === 'payment') {
+        out.payCount++;
+        out.paySum += Math.round(num(it.amount, 0));
+        if (it.mode === 'exact') out.exact++; else out.manual++;
+        if (it.memberIdx === null || it.memberIdx === undefined) out.unmatched++;
+        if (it.duplicate) out.duplicates++;
+        if (it.beforeStart) out.beforeStart++;
+      } else {
+        out.expCount++;
+        out.expSum += Math.round(num(it.amount, 0));
+      }
+      if (it.checked) out.selected++;
+    });
+    return out;
+  }
+
+  function kakaoRawMessage(parsed, plan) {
+    var p = parsed || { rows: [], notes: [] };
+    var it = (plan && plan.items) || [];
+    var pay = 0, exp = 0;
+    it.forEach(function (x) { if (x.kind === 'payment') pay++; else exp++; });
+    var msg = '\uAC70\uB798 ' + p.rows.length + '\uAC74 \uBD84\uC11D \u00B7 \uC785\uAE08 ' + pay + '\uAC74 \u00B7 \uCD9C\uAE08 ' + exp + '\uAC74';
+    var notes = (p.notes || []).slice();
+    if (notes.length) msg += ' \u00B7 ' + notes.join(' ');
+    return msg;
+  }
+
   return {
     STATUS: STATUS,
     num: num,
     fmt: fmt,
+    decodeKakaoBytes: decodeKakaoBytes,
+    parseKakaoDate: parseKakaoDate,
+    parseKakaoAmount: parseKakaoAmount,
+    parseKakaoText: parseKakaoText,
+    kakaoMatchMember: kakaoMatchMember,
+    kakaoDueTotal: kakaoDueTotal,
+    kakaoRecalc: kakaoRecalc,
+    kakaoPlan: kakaoPlan,
+    kakaoItemPatch: kakaoItemPatch,
+    kakaoSummary: kakaoSummary,
+    kakaoRawMessage: kakaoRawMessage,
     pad2: pad2,
     parseISO: parseISO,
     todayISO: todayISO,

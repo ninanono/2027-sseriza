@@ -29,6 +29,7 @@
     delId: null,
     wipe: false,
     pending: null,
+    kakao: null,             /* {parsed, items, skipped} 카뱅 내역 미리보기 */
     loaded: false,
     admin: false,
     email: ''
@@ -37,6 +38,7 @@
   var DB = null;
   var V = null;
   var toastTimer = null;
+  var quietUntil = 0;        /* 내가 막 저장한 직후엔 '다른 사람이 수정' 안내를 잠깐 미룬다 */
 
   /* ---------------- 도구 ---------------- */
 
@@ -501,6 +503,18 @@
     var names = document.querySelectorAll('#memberNames input');
     for (var i = 0; i < names.length; i++) names[i].disabled = !admin;
 
+    /* 카뱅 내역 불러오기 — 관리자에게만 보이고, 로그아웃하면 닫힌다 */
+    if ($('kakaoBar')) $('kakaoBar').hidden = !admin;
+    var kpanel = $('kakaoPanel');
+    if (kpanel) {
+      if (!admin) {
+        kpanel.hidden = true;
+        if (S.kakao) clearKakao();
+      }
+      var kin = kpanel.querySelectorAll('input, select, textarea, button');
+      for (var q = 0; q < kin.length; q++) kin[q].disabled = !admin;
+    }
+
     $('setLockNote').hidden = admin;
     $('refToday').hidden = !admin;
     $('fileImp').disabled = !admin;
@@ -636,7 +650,7 @@
       render({ settings: !keep });
       showErr('');
       setStatus('live', '실시간 연결됨 · ' + clock());
-      toast('다른 사람이 수정했어요 — 최신 상태로 맞췄어요');
+      if (Date.now() >= quietUntil) toast('다른 사람이 수정했어요 — 최신 상태로 맞췄어요');
     }).catch(function (err) {
       setStatus('err', '새로 고치지 못했어요');
       showErr(window.MoimBackend.errText(err));
@@ -885,6 +899,236 @@
     });
   }
 
+  /* ---------------- 카뱅 내역 불러오기 (관리자만) ---------------- */
+
+  function kakaoOpts() {
+    return {
+      year: S.year, fee: S.fee, unit: S.unit, startMonth: S.startMonth,
+      members: S.members, payments: S.payments, today: refIso()
+    };
+  }
+
+  function openKakao() {
+    if (!isAdmin()) { toast('카뱅 내역 불러오기는 관리자만 할 수 있어요'); return; }
+    $('kakaoPanel').hidden = false;
+    $('kakaoPanel').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (!S.kakao) setTimeout(function () { $('kakaoText').focus(); }, 120);
+  }
+
+  function closeKakao() {
+    $('kakaoPanel').hidden = true;
+  }
+
+  function clearKakao() {
+    S.kakao = null;
+    $('kakaoText').value = '';
+    $('kakaoFile').value = '';
+    $('kakaoPreview').hidden = true;
+    $('kakaoList').innerHTML = '';
+    $('kakaoSum').textContent = '';
+    $('kakaoHint').textContent = '카카오뱅크 앱의 거래내역을 복사해 붙여넣거나, 내려받은 CSV·TSV 파일을 열어 주세요. 날짜·금액·입금자만 있으면 됩니다.';
+    $('kakaoState').textContent = '붙여넣기 또는 파일';
+  }
+
+  function kakaoAnalyze(text, encoding) {
+    if (!isAdmin()) { toast('카뱅 내역 불러오기는 관리자만 할 수 있어요'); return; }
+    var raw = (text === undefined || text === null) ? $('kakaoText').value : String(text);
+    if (!raw.trim()) { toast('거래내역을 붙여넣거나 파일을 골라 주세요'); return; }
+    var parsed = C.parseKakaoText(raw, { year: S.year, encoding: encoding || 'utf-8' });
+    var plan = C.kakaoPlan(parsed, kakaoOpts());
+    S.kakao = { parsed: parsed, items: plan.items, skipped: plan.skipped };
+    var sum = C.kakaoSummary(plan.items);
+    $('kakaoHint').textContent = C.kakaoRawMessage(parsed, plan) +
+      (sum.payCount || sum.expCount ? '' : ' 날짜와 금액이 함께 있는 줄을 붙여넣어 주세요.');
+    $('kakaoState').textContent = (parsed.format === 'line' ? '붙여넣은 글' : parsed.format.toUpperCase()) +
+      ' · ' + (parsed.encoding === 'euc-kr' ? 'EUC-KR' : 'UTF-8');
+    $('kakaoPreview').hidden = !(plan.items.length);
+    renderKakao();
+  }
+
+  function kakaoFile(file) {
+    if (!file) return;
+    if (!isAdmin()) { toast('카뱅 내역 불러오기는 관리자만 할 수 있어요'); return; }
+    var reader = new FileReader();
+    reader.onload = function () {
+      var dec = C.decodeKakaoBytes(new Uint8Array(reader.result));
+      var text = dec.text.slice(0, 200000);
+      $('kakaoText').value = text;
+      kakaoAnalyze(text, dec.encoding);
+      toast(dec.encoding === 'euc-kr' ? 'EUC-KR 파일을 읽었어요' : '파일을 읽었어요');
+    };
+    reader.onerror = function () { toast('파일을 읽지 못했어요'); };
+    reader.readAsArrayBuffer(file);
+  }
+
+  function kakaoMemberOptions(idx) {
+    var none = (idx === null || idx === undefined || idx < 0);
+    var h = '<option value=""' + (none ? ' selected' : '') + '>회원 선택</option>';
+    for (var i = 0; i < N; i++) {
+      h += '<option value="' + i + '"' + (i === idx ? ' selected' : '') + '>' + esc(S.members[i] || ('회원 ' + (i + 1))) + '</option>';
+    }
+    return h;
+  }
+
+  function kakaoMonthOptions(it) {
+    var h = '';
+    for (var m = 1; m <= 12; m++) {
+      h += '<option value="' + m + '"' + (m === it.month ? ' selected' : '') + '>' + it.year + '년 ' + m + '월</option>';
+    }
+    return h;
+  }
+
+  function kakaoPayRow(it) {
+    var flags = [];
+    if (it.memberIdx === null || it.memberIdx === undefined) flags.push('<span class="chip s-unpaid">이름 매칭 안 됨</span>');
+    if (it.duplicate) flags.push('<span class="chip s-late">이미 기록 있음</span>');
+    if (it.sameMonth) flags.push('<span class="chip s-late">같은 달 중복</span>');
+    if (it.beforeStart) flags.push('<span class="chip s-excluded">집계 시작 월 이전</span>');
+    if (it.noDate) flags.push('<span class="chip s-unpaidSoon">날짜 없음</span>');
+    else if (it.guessed) flags.push('<span class="chip s-unpaidSoon">입금 표시 없음</span>');
+    var tag = (it.memberIdx === null || it.memberIdx === undefined)
+      ? ''
+      : (it.mode === 'exact'
+        ? '<span class="chip s-ontime">회비와 일치</span>'
+        : '<span class="chip s-partial">차액 ' + signed(it.diff) + '원</span>');
+    return '<div class="krow' + (it.checked ? '' : ' off') + '" data-k="' + it.k + '">' +
+      '<label class="kc"><input type="checkbox" data-kakao="check" data-k="' + it.k + '" aria-label="반영 선택"' + (it.checked ? ' checked' : '') + '></label>' +
+      '<div class="km">' +
+        '<div class="k1"><span class="kname">' + esc(it.desc || '내용 없음') + '</span>' +
+        '<span class="kamt">+' + money(it.amount) + '</span></div>' +
+        '<div class="k2">' + (it.date ? shortDate(it.date) : '날짜 없음') + (it.time ? ' ' + esc(it.time) : '') +
+        ' · 회비+벌금 ' + money(it.expected) + '원 ' + tag + '</div>' +
+        '<div class="kf">' +
+          '<select data-kakao="member" data-k="' + it.k + '" aria-label="회원">' + kakaoMemberOptions(it.memberIdx) + '</select>' +
+          '<select data-kakao="month" data-k="' + it.k + '" aria-label="적용 월">' + kakaoMonthOptions(it) + '</select>' +
+          '<input type="number" min="1" max="31" inputmode="numeric" data-kakao="day" data-k="' + it.k + '" value="' + it.day + '" aria-label="입금일">' +
+        '</div>' +
+        (flags.length ? '<div class="kf2">' + flags.join(' ') + '</div>' : '') +
+      '</div></div>';
+  }
+
+  function kakaoExpRow(it) {
+    return '<div class="krow' + (it.checked ? '' : ' off') + '" data-k="' + it.k + '">' +
+      '<label class="kc"><input type="checkbox" data-kakao="check" data-k="' + it.k + '" aria-label="반영 선택"' + (it.checked ? ' checked' : '') + '></label>' +
+      '<div class="km">' +
+        '<div class="k1"><span class="kname">' + esc(it.desc || '카뱅 출금') + '</span>' +
+        '<span class="kamt out">−' + money(it.amount) + '</span></div>' +
+        '<div class="k2">' + shortDate(it.date) + ' · 지출로 등록 · ' + esc(it.method || '계좌이체') + '</div>' +
+      '</div></div>';
+  }
+
+  function renderKakaoSum() {
+    if (!S.kakao) return;
+    var sum = C.kakaoSummary(S.kakao.items);
+    var parts = ['<b>' + sum.selected + '</b>건 선택'];
+    if (sum.payCount) parts.push('입금 ' + sum.payCount + '건 ' + money(sum.paySum) + '원');
+    if (sum.expCount) parts.push('출금 ' + sum.expCount + '건 ' + money(sum.expSum) + '원');
+    if (sum.duplicates) parts.push('이미 기록 있음 ' + sum.duplicates + '건');
+    if (sum.unmatched) parts.push('이름 미매칭 ' + sum.unmatched + '건');
+    $('kakaoSum').innerHTML = parts.join(' · ');
+  }
+
+  function renderKakao() {
+    if (!S.kakao) {
+      $('kakaoPreview').hidden = true;
+      $('kakaoSum').textContent = '';
+      $('kakaoList').innerHTML = '';
+      return;
+    }
+    var pay = [], exp = [];
+    S.kakao.items.forEach(function (it) {
+      if (it.kind === 'payment') pay.push(kakaoPayRow(it)); else exp.push(kakaoExpRow(it));
+    });
+    var html = '';
+    if (pay.length) html += '<div class="kakao-sh">입금 → 회비 납부</div>' + pay.join('');
+    if (exp.length) html += '<div class="kakao-sh">출금 → 지출</div>' + exp.join('');
+    if (!html) html = '<div class="empty">반영할 거래가 없어요.</div>';
+    $('kakaoList').innerHTML = html;
+    $('kakaoPreview').hidden = false;
+    renderKakaoSum();
+  }
+
+  function kakaoChange(el) {
+    if (!S.kakao || !el || !el.dataset) return;
+    var kind = el.dataset.kakao || '';
+    if (!kind) return;
+    var k = parseInt(el.dataset.k, 10);
+    var it = null;
+    S.kakao.items.forEach(function (x) { if (x.k === k) it = x; });
+    if (!it) return;
+
+    if (kind === 'check') {
+      it.checked = !!el.checked;
+      var row = el.closest ? el.closest('.krow') : null;
+      if (row) row.classList.toggle('off', !it.checked);
+      renderKakaoSum();
+      return;
+    }
+    if (it.kind !== 'payment') return;
+
+    if (kind === 'member') {
+      it.memberIdx = el.value === '' ? null : parseInt(el.value, 10);
+    } else if (kind === 'month') {
+      it.month = parseInt(el.value, 10);
+    } else if (kind === 'day') {
+      var d = parseInt(el.value, 10);
+      if (!isFinite(d) || d < 1 || d > 31) {
+        toast('입금일은 1~31 사이로 넣어 주세요');
+        renderKakao();
+        return;
+      }
+      it.day = d;
+    }
+    C.kakaoRecalc(it, kakaoOpts());
+    renderKakao();
+  }
+
+  function kakaoApply() {
+    if (!isAdmin()) { toast('카뱅 내역 반영은 관리자만 할 수 있어요'); return; }
+    if (!S.kakao) return;
+    var pays = [], exps = [], bad = 0, stamp = Date.now().toString(36);
+    S.kakao.items.forEach(function (it, n) {
+      if (!it.checked) return;
+      if (it.kind === 'payment') {
+        var p = C.kakaoItemPatch(it);
+        if (!p) { bad++; return; }
+        pays.push(p);
+      } else {
+        exps.push({
+          id: 'kb' + stamp + n,
+          date: it.date,
+          desc: String(it.desc || '카뱅 출금').slice(0, 40),
+          amount: it.amount,
+          method: it.method || '계좌이체',
+          memo: String(it.memo || '').slice(0, 40)
+        });
+      }
+    });
+    if (!pays.length && !exps.length) {
+      toast(bad ? '회원과 입금일을 확인해 주세요' : '반영할 항목을 체크해 주세요');
+      return;
+    }
+    var btn = $('kakaoApply');
+    btn.disabled = true;
+    btn.textContent = '반영하는 중…';
+    var done = '입금 ' + pays.length + '건' + (exps.length ? ' · 지출 ' + exps.length + '건' : '') + '을 반영했어요';
+    DB.savePayments(pays).then(function () {
+      return exps.length ? DB.addExpenses(exps) : null;
+    }).then(function () {
+      quietUntil = Date.now() + 1500;
+      clearKakao();
+      $('kakaoPanel').hidden = true;
+      return refreshAll(true);
+    }).then(function () {
+      toast(done);
+    }).catch(function (err) {
+      toast('반영하지 못했어요 — ' + window.MoimBackend.errText(err));
+    }).then(function () {
+      btn.disabled = false;
+      btn.textContent = '선택 항목 반영';
+    });
+  }
+
   function wipeAll() {
     if (!isAdmin()) return;
     var empty = {
@@ -991,6 +1235,11 @@
         refreshAll(false).then(function () { toast('새로 고쳤어요'); }).catch(function () {});
         break;
       case 'refToday': refToToday(); break;
+      case 'kakaoOpen': openKakao(); break;
+      case 'kakaoClose': closeKakao(); break;
+      case 'kakaoParse': kakaoAnalyze(); break;
+      case 'kakaoClear': clearKakao(); break;
+      case 'kakaoApply': kakaoApply(); break;
       case 'login': openLogin(); break;
       case 'logout': doLogout(); break;
       case 'loginclose': closeLogin(); break;
@@ -1035,6 +1284,8 @@
     $('expForm').addEventListener('submit', submitExpense);
     $('btnExpCancel').addEventListener('click', function (e) { e.preventDefault(); cancelEditExp(); });
     $('fileImp').addEventListener('change', function (e) { handleFile(e.target.files && e.target.files[0]); });
+    $('kakaoFile').addEventListener('change', function (e) { kakaoFile(e.target.files && e.target.files[0]); });
+    $('kakaoList').addEventListener('change', function (e) { kakaoChange(e.target); });
 
     $('loginForm').addEventListener('submit', doLogin);
     $('loginModal').addEventListener('click', function (e) {

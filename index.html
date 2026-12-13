@@ -141,6 +141,34 @@
 
     <!-- ===== 월별 회비 ===== -->
     <section id="pane-monthly" hidden>
+      <div class="kakao-top" id="kakaoBar" hidden>
+        <button class="btn sm primary" type="button" id="btnKakao" data-act="kakaoOpen">카뱅 내역 불러오기</button>
+        <span class="kakao-top-note">카카오뱅크 거래내역을 붙여넣으면 입금자를 회원과 자동으로 맞춰 드려요.</span>
+      </div>
+
+      <div class="card pad kakao-panel" id="kakaoPanel" hidden>
+        <div class="sec-h"><h2>카카오뱅크 거래내역</h2><span class="r" id="kakaoState">붙여넣기 또는 파일</span></div>
+        <label class="f"><span>거래내역 붙여넣기</span>
+          <textarea id="kakaoText" rows="5" spellcheck="false" placeholder="예) 2027.01.05 14:23  홍길동(1월회비)  +20,000원"></textarea>
+        </label>
+        <div class="row" style="margin-top:8px">
+          <label class="btn sm" id="kakaoFileLabel">CSV·TSV 파일<input type="file" id="kakaoFile" accept=".csv,.tsv,.txt,text/csv,text/plain,text/tab-separated-values" hidden></label>
+          <button class="btn sm primary" type="button" id="btnKakaoParse" data-act="kakaoParse">내역 분석</button>
+          <button class="btn sm" type="button" data-act="kakaoClear">지우기</button>
+          <button class="btn sm ghost" type="button" data-act="kakaoClose">닫기</button>
+        </div>
+        <p class="hint" id="kakaoHint">카카오뱅크 앱의 거래내역을 복사해 붙여넣거나, 내려받은 CSV·TSV 파일을 열어 주세요. 날짜·금액·입금자만 있으면 됩니다.</p>
+
+        <div id="kakaoPreview" hidden>
+          <div class="kakao-sum" id="kakaoSum"></div>
+          <div class="kakao-list" id="kakaoList"></div>
+          <div class="row" style="margin-top:9px">
+            <button class="btn primary" type="button" id="kakaoApply" data-act="kakaoApply">선택 항목 반영</button>
+            <span class="kakao-note" id="kakaoApplyNote">회비와 똑같으면 자동 계산, 다르면 입금액을 그대로 넣습니다.</span>
+          </div>
+        </div>
+      </div>
+
       <div class="chips" id="monthChips"></div>
       <div class="note" id="monthNote" hidden></div>
       <div class="stats" id="monthStrip"></div>

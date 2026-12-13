@@ -4,7 +4,7 @@
    장부 데이터는 항상 Supabase 에서 새로 받아 온다.
    index.html · config.js 는 네트워크 우선이라 수정하면 바로 반영된다.
    ============================================================ */
-var CACHE = 'moim-dues-v1';
+var CACHE = 'moim-dues-v2';
 var ASSETS = [
   './',
   './index.html',
