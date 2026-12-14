@@ -644,9 +644,9 @@
       shownOut += outRows.length;
 
       var badge = '<span class="chip s-' + mo.status + '">' + esc(mo.statusLabel) + '</span>';
-      var line = '기준 ' + money(mo.total) + '원 · 입금 ' + money(mo.inSum) + '원' +
-        (mo.unpaid > 0 ? ' · <b class="short">부족 ' + money(mo.unpaid) + '원</b>' : '') +
-        (mo.outSum + mo.expSum ? ' · 출금 ' + money(mo.outSum + mo.expSum) + '원' : '');
+      var spend = mo.outSum + mo.expSum;
+      var line = '회비 ' + money(mo.fee) + '원 · 벌금 ' + money(mo.penalty) + '원 · 입금 ' + money(mo.inSum) + '원 · 지출 ' + money(spend) + '원' +
+        (mo.unpaid > 0 ? ' · <b class="short">부족 ' + money(mo.unpaid) + '원</b>' : '');
 
       var rows = [];
       if (S.memKind !== 'out') {
@@ -670,7 +670,7 @@
 
       box.push('<div class="card msec">' +
         '<div class="msec-h"><span class="mm">' + mo.month + '월</span>' + badge +
-        (mo.planned ? '<span class="mini">예정</span>' : '') + '</div>' +
+        (mo.planned && mo.status !== 'planned' ? '<span class="mini">예정</span>' : '') + '</div>' +
         '<div class="msec-line">' + line + '</div>' +
         rows.join('') + com + '</div>');
     });
