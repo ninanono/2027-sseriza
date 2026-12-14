@@ -18,7 +18,8 @@
     partial:    { label: '일부납',   cls: 'partial' },
     ontime:     { label: '완납',     cls: 'ontime' },
     grace:      { label: '유예완납', cls: 'grace' },
-    late:       { label: '지연완납', cls: 'late' }
+    late:       { label: '지연완납', cls: 'late' },
+    exempt:     { label: '면제',     cls: 'exempt' }
   };
 
   /* ---------- 작은 도구들 ---------- */
@@ -69,16 +70,25 @@
 
   function payKey(year, m, i) { return year + '_' + m + '_' + i; }
 
-  /* ---------- 벌금 규칙 (기본값은 엑셀 수식과 동일) ----------
-     입금일이 있으면 입금일 기준, 없으면(미납) 기준일 경과일 기준.
-     1~7일 0원 / 8~14일 1단위 / 15~21일 2단위 / 22~28일 3단위 / 29일 이후·미납 4단위
-     경과일 = 기준일 - 그 달 1일  → 8일이 되면 7, 15일이 되면 14 …
+  /* 회원별 월 회비 — memberFees[i] 가 null 이면 공통 회비(base)를 쓴다 */
+  function memberFeeAt(list, i, base) {
+    var b = num(base, 20000);
+    var v = (list && i >= 0 && i < list.length) ? list[i] : null;
+    if (v === null || v === undefined || v === '') return b;
+    return Math.max(0, num(v, b));
+  }
 
-     이 기본값은 바꾸지 않는다(사용자가 정한 규칙). 자동 문자도 같은 날짜
-     (1일 · 5일 · 8일 · 15일 · 22일 · 29일)에 나간다 — smsSchedule() 참고.
+  /* ---------- 벌금 규칙 (기본값은 사용자가 정한 규칙) ----------
+     입금일이 있으면 입금일 기준, 없으면(미납) 기준일 경과일 기준.
+     1~5일 0원 / 6~14일 1단위 / 15~21일 2단위 / 22~28일 3단위 / 29일 이후·미납 4단위
+     경과일 = 기준일 - 그 달 1일  → 6일이 되면 5, 15일이 되면 14 …
+
+     이 기본값은 바꾸지 않는다(사용자가 정한 규칙: 5일까지는 벌금 없음,
+     6일부터 1만 원). 자동 문자도 같은 날짜
+     (1일 · 5일 · 6일 · 15일 · 22일 · 29일)에 나간다 — smsSchedule() 참고.
 
      관리자가 [기본 설정 · 명단]에서 규칙을 바꿀 수 있다.
-       rule = { dueDay: 5, graceDay: 7, tiers: [{fromDay: 8, units: 1}, …] }
+       rule = { dueDay: 5, graceDay: 5, tiers: [{fromDay: 6, units: 1}, …] }
        · dueDay  : 납부 기한 일 (이날까지 내면 0원)
        · graceDay: 유예 마감 일 (dueDay < day <= graceDay 도 0원)
                    graceDay <= dueDay 이면 유예 없음 → dueDay 다음 날부터 연체
@@ -88,9 +98,9 @@
 
   var DEFAULT_RULE = {
     dueDay: 5,
-    graceDay: 7,
+    graceDay: 5,
     tiers: [
-      { fromDay: 8, units: 1 },
+      { fromDay: 6, units: 1 },
       { fromDay: 15, units: 2 },
       { fromDay: 22, units: 3 },
       { fromDay: 29, units: 4 }
@@ -105,10 +115,10 @@
   function normRule(rule) {
     var has = !!(rule && typeof rule === 'object');
     var src = has ? rule : DEFAULT_RULE;
-    var due = Math.round(num(src.dueDay, 5));
-    var grace = Math.round(num(src.graceDay, 7));
-    if (!(due >= 1 && due <= 31)) due = 5;
-    if (!(grace >= 0 && grace <= 31)) grace = 7;
+    var due = Math.round(num(src.dueDay, DEFAULT_RULE.dueDay));
+    var grace = Math.round(num(src.graceDay, DEFAULT_RULE.graceDay));
+    if (!(due >= 1 && due <= 31)) due = DEFAULT_RULE.dueDay;
+    if (!(grace >= 0 && grace <= 31)) grace = DEFAULT_RULE.graceDay;
 
     var list = Array.isArray(src.tiers) ? src.tiers : DEFAULT_RULE.tiers;
     var out = [];
@@ -209,6 +219,7 @@
     var ref = parseISO(input.refDate) || parseISO(todayISO());
     var refDayNum = dayNum(ref.y, ref.m, ref.d);
     var members = (input.members && input.members.length) ? input.members : defaultMembers();
+    var memberFees = Array.isArray(input.memberFees) ? input.memberFees : [];
     var payments = input.payments || {};
     var expenses = input.expenses || [];
     var txns = input.txns || [];
@@ -270,10 +281,12 @@
       var elapsed = refDayNum - dayNum(year, m, 1);
       var excluded = m < startMonth;
       var rows = [];
-      var feeIn = 0, penIn = 0, unpaidCount = 0, unpaidSum = 0, penAccrued = 0, billed = 0;
+      var feeIn = 0, penIn = 0, unpaidCount = 0, unpaidSum = 0, penAccrued = 0, billed = 0, exemptCount = 0;
 
       for (var i = 0; i < members.length; i++) {
         var pay = payments[payKey(year, m, i)] || null;
+        /* 이 회원의 월 회비 (개별 회비가 있으면 그 금액) */
+        var mFee = memberFeeAt(memberFees, i, fee);
         var payDay = null;
         if (pay && pay.d !== null && pay.d !== undefined && pay.d !== '') {
           var dd = Number(pay.d);
@@ -283,26 +296,31 @@
         var grp = txnIn[payKey(year, m, i)] || null;
         var derived = !!(grp && grp.count);
         var day = derived ? grp.maxDay : payDay;
-        var units = (excluded || preStart) ? 0 : penaltyUnits(day, elapsed, rule);
+        /* 관리자가 그 달을 '면제(미납 아님)'로 표시했는가 — 회비·벌금을 청구하지 않는다 */
+        var exempt = !!(pay && (pay.e || pay.exempt));
+        var noCharge = excluded || preStart || exempt;
+        var units = noCharge ? 0 : penaltyUnits(day, elapsed, rule);
         var penalty = units * unit;
-        var total = excluded ? 0 : fee + penalty;
-        var autoPaid = (day === null) ? 0 : total;
+        var total = noCharge ? 0 : mFee + penalty;
+        /* 청구하지 않는 달(시작 전 해·면제)은 입금일만 적혔으면 회비만큼 들어온 것으로 본다 */
+        var autoPaid = (day === null) ? 0 : ((preStart || exempt) ? mFee : total);
         var actual;
         if (excluded || day === null) actual = 0;
         else if (derived) actual = Math.max(0, grp.sum);
         else actual = (pay && pay.a !== null && pay.a !== undefined && pay.a !== '')
           ? Math.max(0, num(pay.a, 0))
           : autoPaid;
-        var unpaid = (excluded || elapsed < 0) ? 0 : Math.max(0, total - actual);
-        var feeRecv = excluded ? 0 : Math.min(actual, fee);
-        var penRecv = excluded ? 0 : Math.min(penalty, Math.max(0, actual - fee));
+        var unpaid = (noCharge || elapsed < 0) ? 0 : Math.max(0, total - actual);
+        var feeRecv = excluded ? 0 : ((preStart || exempt) ? actual : Math.min(actual, mFee));
+        var penRecv = (excluded || preStart || exempt) ? 0 : Math.min(penalty, Math.max(0, actual - mFee));
 
         var status;
         if (excluded) status = 'excluded';
+        else if (exempt) status = 'exempt';                          /* 관리자가 면제로 표시 */
         else if (elapsed < 0) status = 'planned';
+        else if (preStart) status = (actual > 0) ? 'ontime' : 'excluded';   /* 시작 전 해: 청구 없음 · 입금만 기록 */
         else if (day === null) status = (inGraceWindow(elapsed, rule) ? 'unpaid_soon' : 'unpaid');
         else if (actual < total) status = 'partial';
-        else if (preStart) status = 'ontime';      /* 시작 전 해는 벌금을 매기지 않는다 */
         else status = penaltyStage(day, elapsed, rule);
 
         if (status === 'ontime' || status === 'grace' || status === 'late' || status === 'partial') {
@@ -310,6 +328,7 @@
         } else if (status === 'unpaid' || status === 'unpaid_soon') {
           unpaidCount++; unpaidSum += unpaid;
         }
+        if (status === 'exempt') exemptCount++;
         feeIn += feeRecv; penIn += penRecv;
         if (!excluded) { penAccrued += penalty; billed += total; }
 
@@ -320,7 +339,8 @@
           day: day,
           units: units,
           penalty: penalty,
-          fee: excluded ? 0 : fee,
+          fee: noCharge ? 0 : mFee,
+          baseFee: fee,
           total: total,
           actual: actual,
           unpaid: unpaid,
@@ -328,6 +348,9 @@
           penRecv: penRecv,
           status: status,
           statusLabel: STATUS[status].label,
+          preStart: preStart,
+          exempt: exempt,
+          stdFee: fee,
           elapsed: elapsed,
           manualAmount: derived || !!(pay && pay.a !== null && pay.a !== undefined && pay.a !== ''),
           derived: derived,
@@ -363,9 +386,13 @@
         carryOut: carryOut,
         unpaidCount: unpaidCount,
         unpaidSum: unpaidSum,
+        exemptCount: exemptCount,
         penAccrued: penAccrued,
         billed: billed,
-        paidCount: rows.length - unpaidCount
+        /* 시작 전 해(기록용 달)·면제는 '납부 인원'을 실제 입금이 있는 사람으로 센다 */
+        paidCount: (preStart || exemptCount > 0)
+          ? rows.filter(function (row) { return row.actual > 0; }).length
+          : rows.length - unpaidCount
       });
       carry = carryOut;
     }
@@ -401,6 +428,7 @@
       preStartExp: preStartExp,
       preStartOut: preStartOut,
       members: members,
+      memberFees: memberFees.slice(),
       focusMonth: focusMonth,
       months: months,
       yearEnd: months[11].carryOut,
@@ -550,16 +578,19 @@
       return out.join('\n');
     }
 
-    var paid = [], partial = [], unpaid = [];
+    var paid = [], partial = [], unpaid = [], exempt = [];
     mon.rows.forEach(function (r) {
+      if (r.status === 'excluded') return;                       /* 집계 제외 · 시작 전 해 기록용 */
       if (r.status === 'ontime' || r.status === 'grace' || r.status === 'late') paid.push(r);
       else if (r.status === 'partial') partial.push(r);
+      else if (r.status === 'exempt') exempt.push(r);            /* 면제 — 미납으로 세지 않는다 */
       else unpaid.push(r);
     });
 
     out.push('· 회비 ' + fmt(view.fee) + '원 · ' + ruleText(view.rule).due);
-    out.push('· 대상 ' + mon.rows.length + '명 · 납부 ' + paid.length + '명 / 미납 ' + unpaid.length + '명' +
-      (partial.length ? ' · 일부납 ' + partial.length + '명' : ''));
+    out.push('· 대상 ' + (mon.rows.length - exempt.length) + '명 · 납부 ' + paid.length + '명 / 미납 ' + unpaid.length + '명' +
+      (partial.length ? ' · 일부납 ' + partial.length + '명' : '') +
+      (exempt.length ? ' · 면제 ' + exempt.length + '명' : ''));
     out.push('· 수입 ' + fmt(mon.feeIn + mon.penIn) + '원 (회비 ' + fmt(mon.feeIn) + ' + 벌금 ' + fmt(mon.penIn) + ')');
     out.push('· 지출 ' + fmt(mon.exp) + '원 → 잔액 ' + fmt(mon.carryOut) + '원');
     out.push('');
@@ -577,6 +608,11 @@
       out.push(partial.map(function (r) {
         return r.name + ' (' + fmt(r.actual) + '/' + fmt(r.total) + '원)';
       }).join(' · '));
+      out.push('');
+    }
+    if (exempt.length) {
+      out.push('⚪ 면제 ' + exempt.length + '명 (미납 아님)');
+      out.push(exempt.map(function (r) { return r.name; }).join(' · '));
       out.push('');
     }
     if (unpaid.length) {
@@ -646,11 +682,11 @@
   }
 
   /* ---------- 자동 문자 날짜 ----------
-     기본 규칙(기한 5일 · 유예 7일 · 연체 8/15/22/29일)이면
-       1일(입금날) · 5일(입금 마지막 날) · 8일·15일·22일·29일(벌금 1~4단위)
+     기본 규칙(기한 5일 · 유예 없음 · 연체 6/15/22/29일)이면
+       1일(입금날) · 5일(입금 마지막 날) · 6일·15일·22일·29일(벌금 1~4단위)
      규칙을 바꾸면 그 기한·구간 날짜로 바뀐다. */
 
-  var SMS_DAYS_DEFAULT = [1, 5, 8, 15, 22, 29];
+  var SMS_DAYS_DEFAULT = [1, 5, 6, 15, 22, 29];
 
   function wonShort(n) {
     var v = Math.round(num(n, 0));
@@ -841,7 +877,7 @@
       var tot = {
         inSum: 0, outSum: 0, expSum: 0, unpaidCount: 0, unpaidSum: 0,
         paidMonths: 0, lateMonths: 0, graceMonths: 0, partialMonths: 0,
-        unpaidMonths: 0, soonMonths: 0, plannedMonths: 0, excludedMonths: 0,
+        unpaidMonths: 0, soonMonths: 0, plannedMonths: 0, excludedMonths: 0, exemptMonths: 0,
         inCount: 0, outCount: 0, expCount: 0, billed: 0, penalty: 0, net: 0
       };
       for (var m = 1; m <= 12; m++) {
@@ -875,6 +911,7 @@
           statusLabel: row ? row.statusLabel : (mon.state === 'excluded' ? '제외' : '예정'),
           excluded: mon.state === 'excluded',
           planned: mon.state === 'planned',
+          exempt: !!(row && row.exempt),
           fee: row ? row.fee : 0,
           penalty: row ? row.penalty : 0,
           total: row ? row.total : 0,
@@ -911,6 +948,7 @@
           else if (entry.status === 'unpaid') tot.unpaidMonths++;
           else if (entry.status === 'unpaid_soon') { tot.unpaidMonths++; tot.soonMonths++; }
           else if (entry.status === 'planned') tot.plannedMonths++;
+          else if (entry.status === 'exempt') tot.exemptMonths++;
         } else {
           tot.excludedMonths++;
         }
@@ -992,7 +1030,7 @@
 
   /* ---------- 백업 ---------- */
 
-  function backupObject(settings, members, payments, expenses, savedAt, txns) {
+  function backupObject(settings, members, payments, expenses, savedAt, txns, memberFees) {
     return {
       app: 'moim-dues',
       version: 2,
@@ -1006,7 +1044,15 @@
         refDate: settings.refDate
       },
       members: members.slice(),
-      payments: payments,
+      memberFees: (memberFees || []).slice(),
+      payments: (function () {
+        var out = {};
+        Object.keys(payments || {}).forEach(function (k) {
+          var v = payments[k] || {};
+          out[k] = { d: (v.d === undefined ? null : v.d), a: (v.a === undefined ? null : v.a), e: !!v.e };
+        });
+        return out;
+      }()),
       expenses: expenses.slice(),
       transactions: (txns || []).map(function (t) {
         return {
@@ -1035,13 +1081,19 @@
         refDate: parseISO(st.refDate) ? st.refDate : todayISO()
       },
       members: [],
+      memberFees: [],
       payments: {},
       expenses: [],
       txns: []
     };
     if (!isFinite(out.settings.year) || out.settings.year < 1900) out.settings.year = (new Date()).getFullYear();
     var ms = Array.isArray(obj.members) ? obj.members : [];
-    for (var i = 0; i < 8; i++) out.members.push(ms[i] ? String(ms[i]) : '회원 ' + (i + 1));
+    var mfs = Array.isArray(obj.memberFees) ? obj.memberFees : [];
+    for (var i = 0; i < 8; i++) {
+      out.members.push(ms[i] ? String(ms[i]) : '회원 ' + (i + 1));
+      var mf = mfs[i];
+      out.memberFees.push((mf === null || mf === undefined || mf === '') ? null : Math.max(0, num(mf, 0)));
+    }
     var ps = obj.payments || {};
     Object.keys(ps).forEach(function (k) {
       if (!/^\d{4}_\d{1,2}_\d{1,2}$/.test(k)) return;
@@ -1049,8 +1101,9 @@
       var d = (v.d === null || v.d === undefined || v.d === '') ? null : Math.round(num(v.d, 0));
       if (d !== null && (d < 1 || d > 31)) d = null;
       var a = (v.a === null || v.a === undefined || v.a === '') ? null : Math.max(0, num(v.a, 0));
-      if (d === null && a === null) return;
-      out.payments[k] = { d: d, a: a };
+      var e = !!v.e;
+      if (d === null && a === null && !e) return;
+      out.payments[k] = { d: d, a: a, e: e };
     });
     var xs = Array.isArray(obj.expenses) ? obj.expenses : [];
     xs.forEach(function (x, n) {
@@ -1590,9 +1643,9 @@
   }
 
   /* 그 달 그 사람이 내야 할 회비 + 벌금 */
-  function kakaoDueTotal(opts, day) {
+  function kakaoDueTotal(opts, day, memberIdx) {
     opts = opts || {};
-    var fee = num(opts.fee, 20000);
+    var fee = memberFeeAt(opts.memberFees, memberIdx, num(opts.fee, 20000));
     var unit = num(opts.unit, 10000);
     return fee + penaltyUnits(day, 0, opts.rule) * unit;
   }
@@ -1602,7 +1655,7 @@
     if (!item || item.kind !== 'payment') return item;
     opts = opts || {};
     var day = Math.round(num(item.day, 0));
-    var expected = kakaoDueTotal(opts, day);
+    var expected = kakaoDueTotal(opts, day, item.memberIdx);
     var amount = Math.round(num(item.amount, 0));
     item.expected = expected;
     item.diff = amount - expected;
@@ -1622,7 +1675,7 @@
           if (legacy && legacy.d !== null && legacy.d !== undefined && legacy.d !== '') {
             var ld = Math.round(num(legacy.d, 0));
             var la = (legacy.a === null || legacy.a === undefined || legacy.a === '')
-              ? kakaoDueTotal(opts, ld) : Math.round(num(legacy.a, 0));
+              ? kakaoDueTotal(opts, ld, item.memberIdx) : Math.round(num(legacy.a, 0));
             if (ld === day && la === amount) dup = true;
           }
         }
@@ -2092,6 +2145,7 @@
     parseKakaoText: parseKakaoText,
     kakaoMatchMember: kakaoMatchMember,
     kakaoDueTotal: kakaoDueTotal,
+    memberFeeAt: memberFeeAt,
     kakaoRecalc: kakaoRecalc,
     kakaoPlan: kakaoPlan,
     kakaoItemPatch: kakaoItemPatch,

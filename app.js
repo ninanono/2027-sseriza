@@ -22,11 +22,14 @@
     unit: 10000,
     title: '',               /* 모임 이름 (비우면 TITLE_DEFAULT) */
     dueDay: 5,
-    graceDay: 7,
+    graceDay: 5,
     tiers: [],               /* [{fromDay, units}] */
     refDate: '',             /* '' 이면 오늘 날짜를 기준일로 쓴다 */
     refAuto: true,
     members: [],
+    memberFees: [],          /* 인원별 월 회비 (null = 공통 회비) */
+    exemptOk: true,          /* moim_payments.exempt (v7) */
+    feeOk: true,             /* moim_members.custom_fee (v7) */
     payments: {},
     expenses: [],
     txns: [],
@@ -209,6 +212,7 @@
         extraYears: S.extraYears,
         fee: S.fee, unit: S.unit, refDate: refIso(), rule: ruleNow(), title: titleNow(),
         members: S.members.length ? S.members : C.defaultMembers(),
+        memberFees: S.memberFees,
         payments: S.payments, expenses: S.expenses, txns: S.txns
       }, viewYearNow());
     }
@@ -233,7 +237,11 @@
     S.refAuto =!d.settings.refDate;
     S.refDate = d.settings.refDate || '';
     S.members = (d.members || []).slice();
+    S.memberFees = (d.memberFees || []).slice();
     while (S.members.length < MIN_MEMBERS) S.members.push('회원 ' + (S.members.length + 1));
+    while (S.memberFees.length < S.members.length) S.memberFees.push(null);
+    if (DB && DB.exemptSupported) S.exemptOk = !!DB.exemptSupported();
+    if (DB && DB.feeSupported) S.feeOk = !!DB.feeSupported();
     S.payments = d.payments || {};
     S.expenses = (d.expenses || []).slice();
     S.txns = (d.txns || []).slice();
@@ -409,11 +417,17 @@
       /* 아직 시작하지 않은 달: 납부·미납을 0으로 세지 않고 예정으로 보여 준다 */
       stats.push(cardStat(v.focusMonth + '월 납부', '—', '', '아직 시작하지 않은 달'));
       stats.push(cardStat(v.focusMonth + '월 미납', '—', '', '시작되면 자동 계산'));
+    } else if (v.preStart) {
+      /* 시작 전 해(기록용): 회비를 청구하지 않는다 — 입금이 기록된 사람만 센다 */
+      stats.push(cardStat(v.focusMonth + '월 입금 기록', mon.paidCount + '<span class="u">/' + total + '명</span>',
+        '', '<div class="bar"><i style="width:' + paidRate + '%"></i></div>'));
+      stats.push(cardStat(v.focusMonth + '월 미납', '—', '', '청구하지 않아요'));
     } else {
       stats.push(cardStat(v.focusMonth + '월 납부', mon.paidCount + '<span class="u">/' + total + '명</span>',
         '', '<div class="bar"><i style="width:' + paidRate + '%"></i></div>'));
       stats.push(cardStat(v.focusMonth + '월 미납', mon.unpaidCount + (mon.unpaidCount ? '명' : ''),
-        mon.unpaidCount ? money(mon.unpaidSum) + '원' : '전원 완납'));
+        mon.unpaidCount ? money(mon.unpaidSum) + '원'
+          : (mon.exemptCount ? '면제 ' + mon.exemptCount + '명 · 나머지 완납' : '전원 완납')));
     }
     stats.push(cardStat(v.focusMonth + '월 벌금', money(mon.penAccrued),
       '원', [lateCount ? '지연 ' + lateCount : '',
@@ -555,25 +569,33 @@
       } else if (v.preStart) {
         $('monthNote').className = 'note';
         $('monthNote').textContent = '시작 전 해(' + v.year + '년)예요 — 여기서 기록한 입금·지출이 ' +
-          S.year + '년 기초 이월로 이어집니다. (벌금은 매기지 않아요)';
+          S.year + '년 기초 이월로 이어집니다. (회비 청구·벌금 없이 기록만 해요)';
       }
       $('monthCard').hidden = false;
       $('memberList').innerHTML = mon.rows.map(function (r) {
         var open = admin && S.openIdx === r.index;
         var sub;
-        if (r.status === 'excluded') sub = '집계 제외';
+        if (v.preStart) sub = r.day === null ? '청구 없음 · 기록용' : '입금 ' + money(r.actual) + '원';
+        else if (r.status === 'excluded') sub = '집계 제외';
         else if (r.status === 'planned') sub = '예정';
         else if (r.day === null) sub = (r.penalty ? '미납 · 벌금 ' + money(r.penalty) + '원' : '미납');
         else if (r.derived && r.txnCount > 1) sub = r.txnDays.join('·') + '일 입금 ' + r.txnCount + '건 · 합계 ' + money(r.txnSum) + '원';
         else sub = r.day + '일 입금' + (r.penalty ? ' · 벌금 ' + money(r.penalty) + '원' : ' · 벌금 없음');
+        if (r.status === 'exempt' && r.day === null) sub = '면제 · 청구 없음';
+        else if (r.status === 'exempt') sub = r.day + '일 입금 · 면제';
+        var dayTxt;
+        if (v.preStart) dayTxt = r.day === null ? '—' : r.day + '일';
+        else if (r.status === 'exempt') dayTxt = r.day === null ? '면제' : r.day + '일';
+        else dayTxt = r.day === null ? '미납' : r.day + '일';
+        var stLabel = v.preStart ? (r.day === null ? '기록' : '입금') : r.statusLabel;
         return '<div class="mrow' + (open ? ' open' : '') + (admin ? '' : ' ro') + '" data-row="' + r.index + '">' +
           '<button type="button" class="mbtn" data-act="toggle" data-i="' + r.index + '">' +
           '<span class="c-nm"><span class="nm">' + esc(r.name) + '</span><span class="sub">' + esc(sub) + '</span></span>' +
-          '<span class="c-day">' + (r.day === null ? '미납' : r.day + '일') + '</span>' +
+          '<span class="c-day">' + dayTxt + '</span>' +
           '<span class="c-fee">' + money(r.fee) + '</span>' +
           '<span class="c-pen">' + (r.penalty ? money(r.penalty) : '—') + '</span>' +
           '<span class="c-tot">' + money(r.total) + '</span>' +
-          '<span class="c-st"><span class="chip s-' + r.status + '">' + r.statusLabel + '</span></span></button>' +
+          '<span class="c-st"><span class="chip s-' + r.status + '">' + stLabel + '</span></span></button>' +
           (open ? editHtml(r) : '') +
           '</div>';
       }).join('');
@@ -588,7 +610,7 @@
   }
 
   function editHtml(r) {
-    var auto = r.total;
+    var auto = r.preStart ? r.stdFee : r.total;
     var multi = r.derived && r.txnCount > 1;
     return '<div class="medit">' +
       '<div class="grid">' +
@@ -601,9 +623,17 @@
       '</div>' +
       '<p class="hint">' + (multi
         ? '개인별 내역의 입금 ' + r.txnCount + '건(' + money(r.txnSum) + '원)으로 계산되고 있어요. 여기서 고치면 그 입금 건들도 함꺼 바뀝니다.'
-        : '1~5일 입금 0원 · 6~7일 0원(유예) · 8일부터 1만원씩 늘어 최대 4만원.<br>미납이면 비워 두세요. 날짜가 지날수록 벌금이 자동으로 쌓입니다.') + '</p>' +
+        : (r.preStart
+          ? '시작 전 해 기록용이에요 — 입금일만 적으면 회비 ' + money(r.stdFee) + '원 입금으로 기록되고, 청구·벌금은 매기지 않습니다.'
+          : (r.status === 'exempt'
+            ? '면제한 달이라 회비·벌금을 청구하지 않습니다. 입금이 있으면 적어 두면 잔액에 들어갑니다.'
+            : '이 회원 회비 ' + money(r.fee) + '원 · 1~5일 입금 0원 · 6일부터 1만원씩 늘어 최대 4만원.<br>미납이면 비워 두세요. 날짜가 지날수록 벌금이 자동으로 쌓입니다.'))) + '</p>' +
       '<div class="acts">' +
       '<button type="button" class="btn sm" data-act="markunpaid" data-i="' + r.index + '">미납으로</button>' +
+      (r.preStart ? '' :
+        '<button type="button" class="btn sm' + (r.status === 'exempt' ? ' on' : ' ghost') + '" data-act="exempt" data-i="' + r.index + '"' +
+        ' title="이 회원·이 달은 회비를 받지 않습니다">' +
+        (r.status === 'exempt' ? '면제 해제' : '면제 (미납 아님)') + '</button>') +
       '<button type="button" class="btn sm ghost" data-act="reset" data-i="' + r.index + '">입력 지우기</button>' +
       '<button type="button" class="btn sm ghost" data-act="memview" data-i="' + r.index + '">개인별 내역</button>' +
       '</div></div>';
@@ -857,7 +887,9 @@
     var n = memCount();
     var admin = isAdmin();
     var showPhone = admin && S.contactsOk;
+    var showFee = admin && S.feeOk;
     var sig = n + '|' + (admin ? 'a' : 'r') + '|' + (showPhone ? 'p' : '') + '|' +
+      (showFee ? 'f' + (S.memberFees || []).join(',') : '') + '|' +
       (S.nameDel === null ? '' : S.nameDel) + '|' +
       (showPhone ? Object.keys(S.contacts).sort().map(function (k) { return k + ':' + S.contacts[k]; }).join(',') : '');
     if (!force && box.getAttribute('data-sig') === sig) {
@@ -867,6 +899,11 @@
         if (el0 && el0 !== document.activeElement) el0.value = S.members[u] || '';
         var el1 = $('mPhone' + u);
         if (el1 && el1 !== document.activeElement) el1.value = S.contacts[u] || '';
+        var el2 = $('mFee' + u);
+        if (el2 && el2 !== document.activeElement) {
+          var fv = (S.memberFees || [])[u];
+          el2.value = (fv === null || fv === undefined) ? '' : C.fmt(fv);
+        }
       }
       renderPhoneNote();
       return;
@@ -889,6 +926,12 @@
           ? '<input type="tel" class="mphone" id="mPhone' + i + '" data-phone="' + i + '" inputmode="tel"' +
             ' maxlength="18" autocomplete="off" placeholder="010-0000-0000"' +
             ' aria-label="' + esc(nm) + ' 문자 받을 번호" value="' + esc(S.contacts[i] || '') + '">'
+          : '') +
+        (showFee
+          ? '<input type="text" class="mfee" id="mFee' + i + '" data-fee="' + i + '" inputmode="numeric"' +
+            ' autocomplete="off" placeholder="기본 ' + money(S.fee) + '"' +
+            ' aria-label="' + esc(nm) + ' 개별 회비 (비우면 공통 회비)" value="' +
+            (((S.memberFees || [])[i] === null || (S.memberFees || [])[i] === undefined) ? '' : C.fmt(S.memberFees[i])) + '">'
           : '') +
         '</div>';
     }
@@ -978,6 +1021,7 @@
 
     /* 화면 먼저 (그다음 서버) */
     S.members.splice(idx, 1);
+    if (S.memberFees.length > idx) S.memberFees.splice(idx, 1);
     var nextPay = {};
     Object.keys(S.payments || {}).forEach(function (k) {
       var p = String(k).split('_');
@@ -1025,6 +1069,7 @@
     var nm = '회원 ' + (idx + 1);
     quietUntil = Date.now() + 2500;
     S.members.push(nm);
+    S.memberFees.push(null);
     render({ names: true });
     if (!DB || !DB.addMember) return;
     S.nameBusy = true;
@@ -1037,6 +1082,7 @@
     }).catch(function (err) {
       S.nameBusy = false;
       S.members.splice(idx, 1);
+      if (S.memberFees.length > idx) S.memberFees.splice(idx, 1);
       render({ names: true });
       toast('추가하지 못했어요 — ' + window.MoimBackend.errText(err));
     });
@@ -1666,6 +1712,42 @@
     window.scrollTo({ top: 0, behavior: 'auto' });
   }
 
+  /* 그 회원·그 달을 '면제(미납 아님)'로 표시하거나 해제한다 */
+  function setExempt(i, on) {
+    if (!isAdmin()) { toast('관리자만 면제로 바꿀 수 있어요'); return; }
+    if (!S.exemptOk) {
+      toast('면제는 Supabase에 v7 설정이 필요해요 — supabase-migrate-v7-exempt.sql 을 실행해 주세요');
+      return;
+    }
+    var y = viewYearNow(), mo = S.month, k = C.payKey(y, mo, i);
+    var cur = S.payments[k] || { d: null, a: null };
+    var next = { d: cur.d === undefined ? null : cur.d, a: cur.a === undefined ? null : cur.a, e: !!on };
+    if (!next.e && next.d === null && next.a === null) delete S.payments[k]; else S.payments[k] = next;
+    V = null;
+    render();
+    persist(DB.savePayment(y, mo, i, next), on ? '면제로 표시했어요 (미납 아님)' : '면제를 풀었어요');
+  }
+
+  /* 인원별 월 회비 — 비우면 공통 회비를 따른다 */
+  function saveFee(i, raw) {
+    if (!isAdmin()) { toast('관리자만 개별 회비를 바꿀 수 있어요'); return; }
+    if (!S.feeOk) {
+      toast('개별 회비는 Supabase에 v7 설정이 필요해요 — supabase-migrate-v7-exempt.sql 을 실행해 주세요');
+      return;
+    }
+    var val = String(raw == null ? '' : raw).trim();
+    var v = null;
+    if (val !== '') {
+      var n = Math.round(C.num(val.replace(/[^0-9]/g, ''), -1));
+      if (!(n >= 0)) { toast('회비는 0원 이상 숫자로 넣어 주세요'); render({ names: true }); return; }
+      v = n;
+    }
+    S.memberFees[i] = v;
+    V = null;
+    render({ names: true });
+    persist(DB.saveMemberFee(i, S.members[i], v), v === null ? '공통 회비를 따르게 했어요' : '개별 회비를 저장했어요');
+  }
+
   function setDay(i, raw) {
     if (!isAdmin()) { toast('관리자만 입금일을 바꿀 수 있어요'); return; }
     var y = viewYearNow(), mo = S.month;
@@ -1701,10 +1783,10 @@
 
     var k = C.payKey(y, mo, i);
     var cur = S.payments[k] || { d: null, a: null };
-    var next = { d: d, a: cur.a };
-    if (next.d === null && next.a === null) delete S.payments[k]; else S.payments[k] = next;
+    var next = { d: d, a: cur.a === undefined ? null : cur.a, e: !!cur.e };
+    if (!next.e && next.d === null && next.a === null) delete S.payments[k]; else S.payments[k] = next;
     render();
-    persist(DB.savePayment(y, mo, i, (next.d === null && next.a === null) ? null : next), '저장했어요');
+    persist(DB.savePayment(y, mo, i, (next.d === null && next.a === null && !next.e) ? null : next), '저장했어요');
   }
 
   function setAmt(i, raw) {
@@ -1747,10 +1829,10 @@
     }
     var a = null;
     if (val !== '') a = Math.max(0, C.num(val, 0));
-    var next = { d: cur.d, a: a };
-    if (next.d === null && next.a === null) delete S.payments[k]; else S.payments[k] = next;
+    var next = { d: cur.d, a: a, e: !!cur.e };
+    if (!next.e && next.d === null && next.a === null) delete S.payments[k]; else S.payments[k] = next;
     render();
-    persist(DB.savePayment(y, mo, i, (next.d === null && next.a === null) ? null : next), '저장했어요');
+    persist(DB.savePayment(y, mo, i, (next.d === null && next.a === null && !next.e) ? null : next), '저장했어요');
   }
 
   function clearPay(i) {
@@ -3118,6 +3200,10 @@
         render();
         break;
       case 'markunpaid': setDay(i, ''); break;
+      case 'exempt':
+        var exRow = view().months[S.month - 1].rows[i];
+        setExempt(i, !(exRow && exRow.status === 'exempt'));
+        break;
       case 'reset': clearPay(i); break;
       case 'copy': copyText($('noticeText').textContent); break;
       /* ---------- 공지 ---------- */
@@ -3355,6 +3441,10 @@
       if (!el || !el.dataset) return;
       if (el.dataset.phone !== undefined) {
         savePhone(parseInt(el.dataset.phone, 10), el.value);
+        return;
+      }
+      if (el.dataset.fee !== undefined) {
+        saveFee(parseInt(el.dataset.fee, 10), el.value);
         return;
       }
       if (el.dataset.idx === undefined) return;

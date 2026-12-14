@@ -111,7 +111,8 @@ def static_checks():
     files = ["index.html", "config.js", "manifest.json", "core.js", "store.js", "app.js", "xlsx.js",
              "styles.css", "sw.js", "supabase-setup.sql", "supabase-migrate-v2.sql",
              "supabase-migrate-v3-sms.sql", "supabase-migrate-v4-members.sql",
-             "supabase-migrate-v5-settings-sms.sql",
+             "supabase-migrate-v5-settings-sms.sql", "supabase-migrate-v6-auto-sms.sql",
+             "supabase-migrate-v7-exempt.sql",
              "vendor/supabase-js-2.120.0.js", "vendor/exceljs.min.js",
              "icons/icon-192.png", "icons/icon-512.png", "icons/icon-maskable-512.png",
              "icons/apple-touch-icon.png", "README.md"]
@@ -148,8 +149,8 @@ def static_checks():
         if a.endswith("/"):
             continue
         check("sw 자산 존재: " + a, os.path.isfile(os.path.join(APP, a.split("?")[0])))
-    check("sw 캐시 버전 v8", "moim-dues-v8" in sw, sw[:120])
-    check("sw 자산 v8", all(("%s?v=8" % f) in sw for f in ["styles.css", "core.js", "store.js", "xlsx.js", "app.js"]), sw[:400])
+    check("sw 캐시 버전 v11", "moim-dues-v11" in sw, sw[:120])
+    check("sw 자산 v11", all(("%s?v=11" % f) in sw for f in ["styles.css", "core.js", "store.js", "xlsx.js", "app.js"]), sw[:400])
 
     print("\n[2] DOM id 일치")
     ids = set(re.findall(r'id="([^"]+)"', html))
@@ -172,7 +173,7 @@ def static_checks():
     check("config.js publishable 키", "sb_publishable_" in cfg)
     check("CDN 미사용(로컬 vendor)", "vendor/supabase-js-2.120.0.js" in html
           and "https://cdn" not in html)
-    check("파일 버전 v8", all(("%s?v=8" % f) in html for f in ["styles.css", "core.js", "store.js", "xlsx.js", "app.js"]))
+    check("파일 버전 v11", all(("%s?v=11" % f) in html for f in ["styles.css", "core.js", "store.js", "xlsx.js", "app.js"]))
     check("개인별 내역 탭", 'data-tab="member"' in html and 'id="pane-member"' in html)
     check("회원 칩·월·구분 필터 id", all(('id="%s"' % i) in html for i in ["memChips", "memMonthChips", "memKindChips"]))
     check("입출금 폼 id", all(('id="%s"' % i) in html for i in ["txnForm", "txnMember", "txnDate", "txnKind",
@@ -302,9 +303,9 @@ def static_checks():
     for col in ["title", "due_day", "grace_day", "tiers"]:
         check("v5: 설정 칸 추가 " + col, "add column if not exists %s" % col in v5)
     check("v5: 기본 모임 이름", "'쎄리자 회비 장부'" in v5)
-    check("v5: 기본 기한 5 · 유예 7",
-          "due_day int not null default 5" in v5 and "grace_day int not null default 7" in v5)
-    check("v5: 기본 구간 8·15·22·29", all(('"fromDay":%d' % d) in v5 for d in (8, 15, 22, 29)))
+    check("v5: 기본 기한 5 · 유예 5(유예 없음)",
+          "due_day int not null default 5" in v5 and "grace_day int not null default 5" in v5)
+    check("v5: 기본 구간 6·15·22·29", all(('"fromDay":%d' % d) in v5 for d in (6, 15, 22, 29)))
     check("v5: 공지 표", "create table if not exists public.moim_notices" in v5)
     check("v5: 공지 uuid 기본값", "id                 uuid primary key default gen_random_uuid()" in v5)
     check("v5: 공지 발송 대상 칸", "target_member_idxs int[]" in v5)
@@ -362,6 +363,32 @@ def static_checks():
     check("setup.sql 확인 질의에 공지·전화번호",
           "notice_rows" in setup and "contact_rows" in setup and "moim_title" in setup)
 
+    print("\n[4-6b] v7 면제(exempt) · 인원별 회비(custom_fee) SQL")
+    v7 = read("supabase-migrate-v7-exempt.sql")
+    setup = read("supabase-setup.sql")
+    v6 = read("supabase-migrate-v6-auto-sms.sql")
+    check("v7: 면제 칸 추가",
+          "add column if not exists exempt boolean not null default false" in v7)
+    check("v7: 인원별 회비 칸 추가",
+          "add column if not exists custom_fee int check (custom_fee >= 0)" in v7)
+    check("v7: 면제면 0으로 건너뛰기",
+          "if coalesce(v_exempt, false) then" in v7 and "v_units := 0;" in v7
+          and "v_short := 0;" in v7 and "v_total := 0;" in v7)
+    check("v7: 면제 칸 읽기", "select p.exempt" in v7 and "from public.moim_payments p" in v7)
+    check("v7: 인원별 회비 계산", "v_mem_fee   := coalesce(v_m.custom_fee, v_fee)" in v7
+          and "m.custom_fee as custom_fee" in v7)
+    check("v7: 인원별 회비로 합계", "v_total := v_mem_fee + (v_units::bigint * v_unit)" in v7)
+    check("v7: 문구에 인원별 회비", "'fee',     v_mem_fee" in v7)
+    check("v7: 실행 권한", "grant execute on function public.get_unpaid_sms_targets(text, int, int, int) to anon, authenticated" in v7)
+    check("v7: 여러 번 실행 안전", "add column if not exists" in v7 and "create or replace" in v7)
+    check("setup.sql 도 면제 칸",
+          "exempt        boolean not null default false" in setup)
+    check("setup.sql 도 인원별 회비 칸", "custom_fee int check (custom_fee >= 0)" in setup)
+    check("setup.sql 함수도 인원별 회비", "v_mem_fee   := coalesce(v_m.custom_fee, v_fee)" in setup
+          and "'fee',     v_mem_fee" in setup)
+    check("setup.sql 함수도 면제", "if coalesce(v_exempt, false) then" in setup)
+    check("v6 는 그대로 (v7 칸 안 씀)", "custom_fee" not in v6 and "exempt" not in v6)
+
     print("\n[4-7] v8 화면 요소")
     check("v8: 모임 이름·기한·유예 입력",
           all(('id="%s"' % i) in html for i in ["inTitle", "inDue", "inGrace", "ruleHint"]))
@@ -380,11 +407,63 @@ def static_checks():
                "autoUnpaidBody", "autoNoticeBody"]))
     check("v8: 공지 배너는 탭 위", html.index('id="noticeBanner"') < html.index('class="tabs"'))
 
+    print("\n[4-8] v6 날짜별 자동 문자 · 누적 미납 SQL")
+    v6 = read("supabase-migrate-v6-auto-sms.sql")
+    setup = read("supabase-setup.sql")
+    check("v6: p_day 붙은 서명", "p_day   int default null" in v6, v6[:0])
+    check("v6: 예전 3인자 함수 지우기",
+          "drop function if exists public.get_unpaid_sms_targets(text, int, int);" in v6)
+    check("v6: 4인자 실행 권한",
+          "grant execute on function public.get_unpaid_sms_targets(text, int, int, int) to anon, authenticated" in v6)
+    check("v6: 익명 실행 전에 권한 회수",
+          "revoke all on function public.get_unpaid_sms_targets(text, int, int, int) from public" in v6)
+    check("v6: 토큰 확인", "p_token <> v_cfg.webhook_token" in v6)
+    check("v6: extra_years 칸 추가", "add column if not exists extra_years jsonb" in v6)
+    check("v6: 2027년 1월 시작 설정",
+          "set year        = 2027" in v6 and "start_month = 1" in v6, v6[:0])
+    check("v6: extra_years 에 2026 남기기",
+          "select '2026'" in v6 and "jsonb_array_elements_text(coalesce(s.extra_years" in v6)
+    check("v6: 2026년 자료는 지우지 않음",
+          all(("delete from public.%s" % t) not in v6
+              for t in ["moim_payments", "moim_transactions", "moim_expenses"]))
+    check("v6: 기본 벌금 규칙은 건드리지 않음",
+          "grace_day int not null default" not in v6 and "default 6" not in v6
+          and "7/14/21/28" not in v6)
+    check("v6: 집계 시작 넘어가면 미납 아님",
+          "'note', 'not_started'" in v6 and "'before_start', true" in v6)
+    check("v6: 시작 월부터 이번 달까지 누적", "while v_cur <= v_last" in v6)
+    check("v6: 지난 달은 말일 기준", "v_cur + interval '1 month - 1 day'" in v6)
+    for key in ["start", "due", "penalty"]:
+        check("v6: day_type %s" % key, "then '%s'" % key in v6)
+    check("v6: day_type remind", "else 'remind'" in v6)
+    for s in ["월 회비 입금날", "월 회비 입금 마지막 날", "월 회비 및 벌금 안내", "월 회비 안내"]:
+        check("v6: 문구 " + s, s in v6)
+    check("v6: 누적 요청액 줄", "'▶ 총 입금 요청액: '" in v6)
+    check("v6: 지난달 벌금도 합산", "v_prev_pen" in v6)
+    check("v6: 이번 달 냈고 지난달 벌금만 남으면 안내",
+          "님, 미납된 회비 및 벌금 입금 부탁드립니다.'" in v6)
+    check("v6: 미납한 달 목록", "jsonb_array_elements(v_months)" in v6 and "unpaid_months" in v6)
+    for k in ["current_shortage", "current_penalty", "prev_shortage", "day_type"]:
+        check("v6: 응답 칸 " + k, "'%s'" % k in v6)
+    check("v6: 벌금 구간 재사용", "jsonb_array_elements(v_tiers)" in v6)
+    check("v6: 전화번호 있는 사람만", "btrim(c.phone) <> ''" in v6)
+    check("v6: 다 낸 회원 제외", "v_short_sum <= 0" in v6)
+    check("v6: 마지막 확인에 토큰 값 노출 없음",
+          "c.webhook_token, c.account_tail" not in v6 and "as token_set" in v6)
+    check("setup.sql 도 extra_years 칸", "extra_years jsonb  not null default" in setup)
+    check("setup.sql 도 4인자 함수",
+          "p_day   int default null" in setup
+          and "grant execute on function public.get_unpaid_sms_targets(text, int, int, int)" in setup)
+    check("setup.sql 에 옛 3인자 실행 권한 없음",
+          "grant execute on function public.get_unpaid_sms_targets(text, int, int) to" not in setup)
+
     print("\n[4-4] SQL 문법 · PL/pgSQL 파싱")
     parsed = check_sql_syntax("supabase-migrate-v3-sms.sql")
     check_sql_syntax("supabase-migrate-v2.sql")
     check_sql_syntax("supabase-migrate-v4-members.sql")
     check_sql_syntax("supabase-migrate-v5-settings-sms.sql")
+    check_sql_syntax("supabase-migrate-v6-auto-sms.sql")
+    check_sql_syntax("supabase-migrate-v7-exempt.sql")
     check_sql_syntax("supabase-setup.sql")
     if parsed is None:
         print("  (pglast 없음 — 구조 검사만 했습니다)")
@@ -457,8 +536,8 @@ def core_checks(page):
 
     U = 10000
     near("입금일 1일 벌금", got["pen"][0] * U, 0)
-    near("입금일 5일 벌금", got["pen"][2] * U, 0)
-    near("입금일 7일 벌금(유예)", got["pen"][4] * U, 0)
+    near("입금일 5일 벌금(기한일)", got["pen"][2] * U, 0)
+    near("입금일 6일 벌금", got["pen"][3] * U, 10000)
     near("입금일 8일 벌금", got["pen"][5] * U, 10000)
     near("입금일 14일 벌금", got["pen"][7] * U, 10000)
     near("입금일 15일 벌금", got["pen"][8] * U, 20000)
@@ -468,8 +547,10 @@ def core_checks(page):
     near("입금일 29일 벌금", got["pen"][12] * U, 40000)
     near("입금일 31일 벌금", got["pen"][13] * U, 40000)
 
-    near("경과 6일 벌금", got["elapsed"][3] * U, 0)
-    near("경과 7일 벌금", got["elapsed"][4] * U, 10000)
+    near("경과 -5일 벌금", got["elapsed"][0] * U, 0)
+    near("경과 0일(1일) 벌금", got["elapsed"][1] * U, 0)
+    near("경과 5일(6일) 벌금", got["elapsed"][2] * U, 10000)
+    near("경과 6일 벌금", got["elapsed"][3] * U, 10000)
     near("경과 13일 벌금", got["elapsed"][5] * U, 10000)
     near("경과 14일 벌금", got["elapsed"][6] * U, 20000)
     near("경과 20일 벌금", got["elapsed"][7] * U, 20000)
@@ -483,8 +564,8 @@ def core_checks(page):
     near("13일 미납 벌금 10,000", b["penaltyOne"], 10000)
     check("1월 집계 제외", b["state1"] == "excluded", b["state1"])
     near("제외 달 잔액 0", b["carry1"], 0)
-    check("7일 기준 '미납중'", b["status7"] == "unpaid_soon", b["status7"])
-    near("7일 기준 벌금 0", b["pen7"], 0)
+    check("7일 기준 '미납'(유예 없음)", b["status7"] == "unpaid", b["status7"])
+    near("7일 기준 벌금 10,000", b["pen7"], 10000)
     near("15일 기준 2만", b["pen15"], 20000)
     near("22일 기준 3만", b["pen22"], 30000)
     near("29일 기준 4만", b["pen29"], 40000)
@@ -564,21 +645,21 @@ def rule_core_checks(page):
     check("규칙: 구간 오름차순 정렬", [t["fromDay"] for t in c["tiers"]] == [13, 20], c["tiers"])
     check("규칙: 기한·유예", (c["dueDay"], c["graceDay"]) == (10, 12), c)
     d = got["def"]
-    check("규칙 없음 = 기본(5/7/8·15·22·29)",
-          (d["dueDay"], d["graceDay"], [t["fromDay"] for t in d["tiers"]]) == (5, 7, [8, 15, 22, 29]), d)
-    check("규칙 없음 = 예전 계산과 100% 동일(입금일)", got["sameDefault"] is True)
-    check("규칙 없음 = 예전 계산과 100% 동일(미납 경과)", got["sameElapsed"] is True)
+    check("규칙 없음 = 기본(5/5/6·15·22·29)",
+          (d["dueDay"], d["graceDay"], [t["fromDay"] for t in d["tiers"]]) == (5, 5, [6, 15, 22, 29]), d)
+    check("규칙 없음 = 기본 규칙과 100% 동일(입금일)", got["sameDefault"] is True)
+    check("규칙 없음 = 기본 규칙과 100% 동일(미납 경과)", got["sameElapsed"] is True)
     ng = got["noGrace"]
     check("유예 마감 <= 기한이면 유예 없음(6일부터 1단위)", [int(x) for x in got["penNoGrace"]] == [0, 1, 1, 1, 3],
           [int(x) for x in got["penNoGrace"]])
     check("구간이 비면 연체 벌금 0", [int(x) for x in got["penEmpty"]] == [0, 0, 0], got["penEmpty"])
     check("같은 시작일은 뒤 값", [t["units"] for t in got["dupe"]["tiers"]] == [9], got["dupe"]["tiers"])
     b = got["bad"]
-    check("잘못된 값 보정(기한 5 · 유예 7)", (b["dueDay"], b["graceDay"]) == (5, 7), b)
+    check("잘못된 값 보정(기한 5 · 유예 5)", (b["dueDay"], b["graceDay"]) == (5, 5), b)
     check("잘못된 구간은 버림", b["tiers"] == [], b["tiers"])
     check("기본 규칙 판별", got["isDefault"] == [True, True, False], got["isDefault"])
     rt = got["ruleTextDef"]
-    check("기본 규칙 문구", rt["due"] == "매월 5일까지 (6~7일은 유예)" and rt["tierDays"] == "8일·15일·22일·29일", rt)
+    check("기본 규칙 문구", rt["due"] == "매월 5일까지" and rt["tierDays"] == "6일·15일·22일·29일", rt)
     check("바꾼 규칙 문구", got["ruleText"]["due"] == "매월 10일까지 (11~12일은 유예)", got["ruleText"])
 
     vw = got["view"]
@@ -603,6 +684,220 @@ def rule_core_checks(page):
     check("문자 문구(전체): 단톡방 공지와 같음", s["digest"].startswith("📌 2026년 12월 모임 회비"), s["digest"][:60])
     check("문자 대상: 미납 + 번호 있는 사람", [(t["index"], t["phone"]) for t in s["targets"]] == [(1, "01099990000")], s["targets"])
     check("문자 대상: 번호 없으면 없음", s["noPhone"] == [], s["noPhone"])
+
+
+def v9_core_checks(page):
+    """[32] 자동 문자 날짜 · 2026년 기록 → 2027년 기초 이월 (core.js)"""
+    print("\n[32] 자동 문자 날짜 · 2026 기록 → 2027 이월 (core.js)")
+    got = page.evaluate("""() => {
+      const C = window.MoimCore;
+      const out = {};
+      out.defDays = C.smsScheduleDays(C.DEFAULT_RULE);
+      out.defText = C.smsScheduleText(C.DEFAULT_RULE, 10000);
+      out.defLabels = C.smsSchedule(C.DEFAULT_RULE, 10000).map(x => x.units);
+      const custom = {dueDay:10, graceDay:12, tiers:[{fromDay:13,units:2},{fromDay:20,units:5}]};
+      out.cusDays = C.smsScheduleDays(custom);
+      out.cusText = C.smsScheduleText(custom, 10000);
+      out.defRule = C.DEFAULT_RULE;
+
+      const members = ['A', 'B', 'C'];
+      const pay = {};
+      pay[C.payKey(2026, 12, 0)] = {d:3, a:null};
+      pay[C.payKey(2026, 12, 1)] = {d:8, a:null};
+      const input = {
+        year: 2027, startMonth: 1, baseCarry: 0, fee: 20000, unit: 10000,
+        refDate: '2026-12-14', members: members, payments: pay,
+        expenses: [{id:'e1', date:'2026-12-10', desc:'x', amount:5000, method:'현금', memo:''}],
+        txns: [], extraYears: [2026], rule: C.DEFAULT_RULE
+      };
+      const v26 = C.buildYearForView(input, 2026);
+      const v27 = C.buildYearForView(input, 2027);
+      out.v26 = {
+        year: v26.year, preStart: v26.preStart, state1: v26.months[0].state, state12: v26.months[11].state,
+        feeIn: v26.months[11].feeIn, penIn: v26.months[11].penIn, exp: v26.months[11].exp,
+        unpaid: v26.months[11].unpaidSum, unpaidCount: v26.months[11].unpaidCount,
+        penB: v26.months[11].rows[1].penalty, statusB: v26.months[11].rows[1].status,
+        yearEnd: v26.yearEnd, focus: v26.focusMonth
+      };
+      out.v27 = {
+        base: v27.baseCarry, carryIn: v27.months[0].carryIn,
+        state1: v27.months[0].state, yearEnd: v27.yearEnd
+      };
+      /* 2026 기록·추가 연도가 없으면 예전처럼 2027 이 기초 이월금으로 시작 */
+      const clean = Object.assign({}, input, {extraYears: [], payments: {}, expenses: [], txns: []});
+      out.clean = C.buildYearForView(clean, 2027).baseCarry;
+      return out;
+    }""")
+
+    check("자동 문자 날짜 1·5·6·15·22·29", got["defDays"] == [1, 5, 6, 15, 22, 29], got["defDays"])
+    check("자동 문자 날짜 문구", got["defText"] ==
+          "1일(입금날) · 5일(입금 마지막 날) · 6일(벌금 1만 원) · 15일(벌금 2만 원) · 22일(벌금 3만 원) · 29일(벌금 4만 원)",
+          got["defText"])
+    check("자동 문자 벌금 단위 0·1·2·3·4", [int(x) for x in got["defLabels"]] == [0, 0, 1, 2, 3, 4],
+          got["defLabels"])
+    check("규칙을 바꾸면 날짜도 기한·구간 날짜로", got["cusDays"] == [1, 10, 13, 20], got["cusDays"])
+    check("바꾼 규칙 문구", "13일(벌금 2만 원)" in got["cusText"] and "20일(벌금 5만 원)" in got["cusText"],
+          got["cusText"])
+    check("기본 규칙은 그대로(기한5·유예5·6/15/22/29)",
+          got["defRule"] == {"dueDay": 5, "graceDay": 5, "tiers": [
+            {"fromDay": 6, "units": 1}, {"fromDay": 15, "units": 2},
+            {"fromDay": 22, "units": 3}, {"fromDay": 29, "units": 4}]}, got["defRule"])
+
+    a = got["v26"]
+    check("2026 탭: 시작 전 해 표시", a["preStart"] is True, a["preStart"])
+    check("2026 탭: 1월은 집계 제외", a["state1"] == "excluded", a["state1"])
+    check("2026 탭: 12월만 기록", a["state12"] == "active" and a["focus"] == 12, a)
+    near("2026 12월 회비 수입 40,000", a["feeIn"], 40000)
+    near("2026 12월 벌금 수입 0", a["penIn"], 0)
+    near("2026 12월 지출 5,000", a["exp"], 5000)
+    near("2026 12월 미납 0(청구 없음)", a["unpaid"], 0)
+    check("2026 12월 미납 인원 0", a["unpaidCount"] == 0, a["unpaidCount"])
+    near("2026 시작 전 해는 벌금 0", a["penB"], 0)
+    check("2026 지연 입금도 완납 표시", a["statusB"] == "ontime", a["statusB"])
+    near("2026 연말 잔액 35,000", a["yearEnd"], 35000)
+
+    b = got["v27"]
+    near("2027 기초 이월 = 2026 연말 잔액", b["base"], 35000)
+    near("2027 1월 이월금", b["carryIn"], 35000)
+    check("2027 1월은 아직 시작 전", b["state1"] == "planned", b["state1"])
+    near("2027 연말 잔액도 이월 유지", b["yearEnd"], 35000)
+    near("2026 기록 없으면 기초 이월 0", got["clean"], 0)
+
+
+def v7_core_checks(page):
+    """[34] core.js 면제(exempt) · 인원별 회비(memberFees) 단위 검사"""
+    print("\n[34] 면제 · 인원별 회비 (core.js)")
+    got = page.evaluate("""() => {
+      const C = window.MoimCore;
+      const out = {};
+      const members = ['A','B','C','D'];
+      const base = {year:2026, startMonth:12, baseCarry:0, fee:20000, unit:10000,
+                    refDate:'2026-12-14', members:members, payments:{}, expenses:[]};
+
+      /* 1) 면제 (입금 기록 없음) */
+      const pEx = {}; pEx[C.payKey(2026,12,1)] = {d:null, a:null, e:true};
+      const vEx = C.buildYear(Object.assign({}, base, {payments:pEx}));
+      out.ex = {
+        status: vEx.months[11].rows[1].status,
+        label: vEx.months[11].rows[1].statusLabel,
+        fee: vEx.months[11].rows[1].fee,
+        penalty: vEx.months[11].rows[1].penalty,
+        total: vEx.months[11].rows[1].total,
+        unpaid: vEx.months[11].rows[1].unpaid,
+        unpaidCount: vEx.months[11].unpaidCount,
+        unpaidSum: vEx.months[11].unpaidSum,
+        exemptCount: vEx.months[11].exemptCount,
+        sms: (C.smsTargets(vEx, 12, {0:'01000000001',1:'01000000002',2:'01000000003',3:'01000000004'}) || []).map(t => t.index),
+        notice: C.buildNotice(vEx, 12)
+      };
+
+      /* 2) 면제 + 입금 기록 (돈은 들어왔고 청구는 없음) */
+      const pD = {}; pD[C.payKey(2026,12,2)] = {d:9, a:null, e:true};
+      const vD = C.buildYear(Object.assign({}, base, {payments:pD}));
+      out.exPay = {
+        status: vD.months[11].rows[2].status,
+        day: vD.months[11].rows[2].day,
+        actual: vD.months[11].rows[2].actual,
+        fee: vD.months[11].rows[2].fee,
+        total: vD.months[11].rows[2].total,
+        feeIn: vD.months[11].feeIn,
+        penIn: vD.months[11].penIn,
+        carryOut: vD.months[11].carryOut
+      };
+
+      /* 3) 인원별 회비 */
+      const vFee = C.buildYear(Object.assign({}, base,
+        {refDate:'2026-12-03', memberFees:[null, 10000, 30000, 0]}));
+      out.fee = {
+        fees: vFee.months[11].rows.map(r => r.fee),
+        totals: vFee.months[11].rows.map(r => r.total),
+        unpaid: vFee.months[11].rows.map(r => r.unpaid),
+        unpaidSum: vFee.months[11].unpaidSum
+      };
+      const vFee16 = C.buildYear(Object.assign({}, base,
+        {refDate:'2026-12-16', memberFees:[null, 10000, 30000, 0]}));
+      out.feeLate = vFee16.months[11].rows.map(r => r.total);   /* 2단위(2만) + 개별 회비 */
+
+      /* 4) 면제 + 개별 회비 → 청구 0 */
+      const pMix = {}; pMix[C.payKey(2026,12,0)] = {d:null, a:null, e:true};
+      const vMix = C.buildYear(Object.assign({}, base,
+        {refDate:'2026-12-03', memberFees:[30000, null, null, null], payments:pMix}));
+      out.mix = { fee0: vMix.months[11].rows[0].fee, total0: vMix.months[11].rows[0].total,
+                  status0: vMix.months[11].rows[0].status,
+                  fee1: vMix.months[11].rows[1].fee };
+
+      /* 5) 시작 전 해(preStart) + 개별 회비 → 청구 0, 입금은 이월 */
+      const pPre = {}; pPre[C.payKey(2026,12,2)] = {d:4, a:null};
+      const vPre = C.buildYearForView({year:2027, startMonth:1, baseCarry:0, fee:20000, unit:10000,
+        refDate:'2026-12-20', members:members, memberFees:[null, null, 30000, null],
+        payments:pPre, expenses:[], txns:[], extraYears:[2026]}, 2026);
+      out.pre = { state: vPre.months[11].rows[2].status, fee: vPre.months[11].rows[2].fee,
+                  actual: vPre.months[11].rows[2].actual, unpaid: vPre.months[11].unpaidSum,
+                  feeIn: vPre.months[11].feeIn, yearEnd: vPre.yearEnd };
+
+      /* 6) 카뱅 반영 기준액도 개별 회비 */
+      const item = {kind:'payment', memberIdx:1, day:3, amount:10000, year:2027, month:1};
+      C.kakaoRecalc(item, {fee:20000, unit:10000, memberFees:[null, 10000]});
+      out.kakao = { expected: item.expected, mode: item.mode };
+      out.helper = [C.memberFeeAt(null, 0, 20000), C.memberFeeAt([null, 10000], 1, 20000),
+                    C.memberFeeAt([0], 0, 20000), C.memberFeeAt([], 3, 20000)];
+
+      /* 7) 백업 → 복원에 면제·개별 회비가 남는다 */
+      const bk = {}; bk[C.payKey(2026,12,1)] = {d:null, a:null, e:true};
+      const obj = C.backupObject({year:2026, startMonth:12, baseCarry:0, fee:20000, unit:10000,
+        refDate:'2026-12-14'}, members, bk, [], undefined, [], [null, 10000]);
+      const back = C.readBackup(JSON.parse(JSON.stringify(obj)));
+      out.backup = { e: !!(back.payments[C.payKey(2026,12,1)] || {}).e,
+                     fees: back.memberFees.slice(0, 2) };
+      return out;
+    }""")
+
+    e = got["ex"]
+    check("면제: 상태 '면제'", e["status"] == "exempt" and e["label"] == "면제", (e["status"], e["label"]))
+    near("면제: 회비 0", e["fee"], 0)
+    near("면제: 벌금 0", e["penalty"], 0)
+    near("면제: 합계 0", e["total"], 0)
+    near("면제: 미납 0", e["unpaid"], 0)
+    check("면제: 미납 인원 3명(면제 제외)", e["unpaidCount"] == 3, e["unpaidCount"])
+    check("면제: 면제 인원 1명", e["exemptCount"] == 1, e["exemptCount"])
+    check("면제: 문자 대상에서 빠짐", e["sms"] == [0, 2, 3], e["sms"])
+    check("면제: 공지에 '면제'로", "면제 1명" in e["notice"] and "미납 3명" in e["notice"], e["notice"][:300])
+
+    p = got["exPay"]
+    check("면제+입금: 상태는 면제", p["status"] == "exempt", p["status"])
+    near("면제+입금: 실제 입금 20,000", p["actual"], 20000)
+    near("면제+입금: 회비 수입에 들어감", p["feeIn"], 20000)
+    near("면제+입금: 벌금 수입 0", p["penIn"], 0)
+    near("면제+입금: 잔액 20,000", p["carryOut"], 20000)
+
+    f = got["fee"]
+    check("개별 회비: 회원별 금액", [int(x) for x in f["fees"]] == [20000, 10000, 30000, 0],
+          [int(x) for x in f["fees"]])
+    check("개별 회비: 합계도 회원별", [int(x) for x in f["totals"]] == [20000, 10000, 30000, 0],
+          [int(x) for x in f["totals"]])
+    near("개별 회비: 미납 합계 60,000", f["unpaidSum"], 60000)
+    check("개별 회비 + 2단위", [int(x) for x in got["feeLate"]] == [40000, 30000, 50000, 20000],
+          [int(x) for x in got["feeLate"]])
+
+    m = got["mix"]
+    check("면제 + 개별 회비: 청구 0", m["status0"] == "exempt" and int(m["fee0"]) == 0 and int(m["total0"]) == 0, m)
+    near("면제 아닌 회원은 공통 회비", m["fee1"], 20000)
+
+    pr = got["pre"]
+    check("시작 전 해 + 개별 회비: 상태 기록", pr["state"] in ("ontime", "excluded"), pr["state"])
+    near("시작 전 해: 회비 청구 0", pr["fee"], 0)
+    near("시작 전 해: 실제 입금은 개별 회비", pr["actual"], 30000)
+    near("시작 전 해: 미납 0", pr["unpaid"], 0)
+    near("시작 전 해: 이월에 반영", pr["yearEnd"], 30000)
+
+    k = got["kakao"]
+    check("카뱅 기준액도 개별 회비", int(k["expected"]) == 10000 and k["mode"] == "exact", k)
+    check("memberFeeAt 기본값", [int(x) for x in got["helper"]] == [20000, 10000, 0, 20000],
+          got["helper"])
+
+    b = got["backup"]
+    check("백업에 면제 표시", b["e"] is True, b["e"])
+    check("백업에 개별 회비", [None if x is None else int(x) for x in b["fees"]] == [None, 10000], b["fees"])
 
 
 def v8_ui_checks(ctx, base):
@@ -642,7 +937,10 @@ def v8_ui_checks(ctx, base):
     page.wait_for_timeout(900)
     open_settings(page)
 
-    # 1) 모임 이름
+    # 0) 자동 문자 날짜 안내 — 기본 규칙(기한 5 · 8/15/22/29)
+    note0 = page.eval_on_selector("#smsScheduleNote", "el => el.textContent")
+    check("자동 문자 날짜 기본 안내(1·5·6·15·22·29)",
+          all(("%d일" % d) in note0 for d in [1, 5, 6, 15, 22, 29]) and "벌금 4만 원" in note0, note0)
     page.fill("#inTitle", "테스트 모임")
     page.dispatch_event("#inTitle", "change")
     page.wait_for_timeout(600)
@@ -675,8 +973,8 @@ def v8_ui_checks(ctx, base):
         check("엑셀에 모임 이름 반영", False, e)
 
     # 2) 납부 기한 · 유예 · 구간
-    check("관리자: 기한 5 · 유예 7 표시",
-          (page.eval_on_selector("#inDue", "el => el.value"), page.eval_on_selector("#inGrace", "el => el.value")) == ("5", "7"))
+    check("관리자: 기한 5 · 유예 5 표시",
+          (page.eval_on_selector("#inDue", "el => el.value"), page.eval_on_selector("#inGrace", "el => el.value")) == ("5", "5"))
     page.fill("#inDue", "10")
     page.dispatch_event("#inDue", "change")
     page.wait_for_timeout(500)
@@ -796,8 +1094,14 @@ def v8_ui_checks(ctx, base):
     check("단축어 발송표시 Endpoint", "mark_notice_sms_sent" in page.inner_text("#autoMarkUrl"))
     check("단축어 token 표시", page.inner_text("#autoToken") == "sms0token0for0test0only0abcdef",
           page.inner_text("#autoToken"))
+    note = page.eval_on_selector("#smsScheduleNote", "el => el.textContent")
+    check("규칙을 바꾸면 자동 문자 날짜도 바뀜",
+          "10일(입금 마지막 날)" in note and "20일(벌금 5만 원)" in note, note)
+    check("자동 문자 날짜 안내에 누적 안내", "합산" in note, note)
     body = page.inner_text("#autoUnpaidBody")
-    check("미납자 본문에 token·연월", "p_token" in body and "p_year" in body and "2026" in body, body)
+    check("미납자 본문은 token 만(연·월 자동)",
+          '"p_token"' in body and '"p_year"' not in body and '"p_month"' not in body, body)
+    check("본문 연·월 자동 안내", "연·월" in page.inner_text("#smsSendBox"), page.inner_text("#smsSendBox")[:200])
 
     # 8) 공지 삭제
     page.locator('#noticeBox [data-act="noticedel"]').first.click()
@@ -814,6 +1118,12 @@ def v8_ui_checks(ctx, base):
     page.wait_for_timeout(700)
     open_settings(page)
     check("로그아웃: 전화번호 칸 사라짐", page.locator("#memberNames .mphone").count() == 0)
+    check("로그아웃: 메모리의 전화번호도 비움",
+          page.evaluate("() => Object.keys(window.__moim.contacts()).length") == 0,
+          page.evaluate("() => window.__moim.contacts()"))
+    check("로그아웃: 문자 미리보기 비움", page.eval_on_selector("#smsPreview", "el => el.value") == "",
+          page.eval_on_selector("#smsPreview", "el => el.value"))
+    check("로그아웃: 문자 대상 번호 목록 비움", page.eval_on_selector("#smsWhoBox", "el => el.innerHTML") == "")
     check("로그아웃: 공지 쓰기 숨김", not page.is_visible("#noticeComposer"))
     check("로그아웃: 문자 발송 숨김", not page.is_visible("#smsSendBox"))
     check("로그아웃: 모임 이름은 그대로", page.inner_text(".hd h1").strip() == "테스트 모임",
@@ -847,6 +1157,219 @@ def v8_ui_checks(ctx, base):
     os.remove(os.path.join(APP, "_harness.html"))
 
 
+def v9_ui_checks(ctx, base):
+    """[33] 브라우저 · 2027년 1월 시작 + 2026년 12월 기록 → 2027 이월"""
+    print("\n[33] 브라우저 · 2027년 1월 시작 · 2026년 12월 기록 → 2027 이월")
+    pre = ("window.__MOCK__.db.moim_settings[0].year = 2027;"
+           "window.__MOCK__.db.moim_settings[0].start_month = 1;"
+           "window.__MOCK__.db.moim_settings[0].base_carry = 0;"
+           "window.__MOCK__.db.moim_settings[0].extra_years = ['2026'];")
+    make_variant("_v9.html", MOCK_CONFIG, mock=True, pre_script=pre)
+    page = ctx.new_page()
+    errs = []
+    page.on("console", lambda m: errs.append("console: " + m.text) if m.type == "error" else None)
+    page.on("pageerror", lambda e: errs.append("pageerror: " + str(e)))
+
+    page.goto(base + "/_v9.html")
+    page.wait_for_timeout(900)
+    check("처음 보는 해는 기준 연도 2027", page.inner_text("#hdSub").startswith("2027년"),
+          page.inner_text("#hdSub"))
+    chips = page.eval_on_selector_all("#yearChips button", "els => els.map(e => e.getAttribute('data-y'))")
+    check("2026 · 2027 연도 칩", "2026" in chips and "2027" in chips, chips)
+    check("2026 은 extra_years 로 남음",
+          page.evaluate("() => window.__moim.state().extraYears.indexOf(2026) >= 0"),
+          page.evaluate("() => window.__moim.state().extraYears"))
+
+    near("2027 기초 이월 56,000", page.evaluate("() => window.__moim.view().baseCarry"), 56000)
+    near("2027 1월 이월금 56,000", page.evaluate("() => window.__moim.view().months[0].carryIn"), 56000)
+    check("2027 1월은 시작 전", page.evaluate("() => window.__moim.view().months[0].state") == "planned",
+          page.evaluate("() => window.__moim.view().months[0].state"))
+
+    page.locator('#yearChips button[data-y="2026"]').click()
+    page.wait_for_timeout(350)
+    check("2026 탭으로 이동", page.inner_text("#hdSub").startswith("2026년"), page.inner_text("#hdSub"))
+    check("2026 탭은 12월로", page.eval_on_selector("#monthChips .on", "el => el.textContent") == "12월",
+          page.eval_on_selector("#monthChips .on", "el => el.textContent"))
+    check("2026 1월은 집계 제외", page.evaluate("() => window.__moim.view().months[0].state") == "excluded",
+          page.evaluate("() => window.__moim.view().months[0].state"))
+    v6 = page.evaluate("() => window.__moim.view()")
+    near("2026 12월 회비 수입 120,000", v6["months"][11]["feeIn"], 120000)
+    near("2026 12월 지출 64,000", v6["months"][11]["exp"], 64000)
+    near("2026 12월 미납 0(청구 없음)", v6["months"][11]["unpaidSum"], 0)
+    check("2026 12월 미납 인원 0", v6["months"][11]["unpaidCount"] == 0,
+          v6["months"][11]["unpaidCount"])
+    near("2026 연말 잔액 56,000", v6["yearEnd"], 56000)
+    check("2026 12월 명단 8명", page.locator("#memberList .mrow").count() == 8,
+          page.locator("#memberList .mrow").count())
+    check("2026 탭 안내에 2027 이월",
+          page.eval_on_selector("#monthNote", "el => el.hidden") is False
+          and "기초 이월" in page.inner_text("#monthNote"),
+          page.inner_text("#monthNote"))
+    page.click('[data-tab="monthly"]')
+    page.wait_for_timeout(200)
+    check("2026 12월 입금일 칸 렌더", page.locator("#memberList .mrow").count() == 8,
+          page.locator("#memberList .mrow").count())
+
+    page.locator('#yearChips button[data-y="2027"]').click()
+    page.wait_for_timeout(350)
+    check("2027 탭으로 복귀", page.inner_text("#hdSub").startswith("2027년"), page.inner_text("#hdSub"))
+    near("2027 이월금 그대로 56,000", page.evaluate("() => window.__moim.view().months[0].carryIn"), 56000)
+    check("연도 전환 콘솔 오류 없음", not errs, errs[:3])
+
+    page.close()
+    os.remove(os.path.join(APP, "_v9.html"))
+
+
+def v7_ui_checks(ctx, base):
+    """[35] 브라우저 · 면제 버튼 · 인원별 회비 입력 (v7)"""
+    print("\n[35] 브라우저 · 면제(미납 아님) · 개별 회비")
+    make_harness()
+    page = ctx.new_page()
+    errs = []
+    page.on("console", lambda m: errs.append("console: " + m.text) if m.type == "error" else None)
+    page.on("pageerror", lambda e: errs.append("pageerror: " + str(e)))
+    page.goto(base + "/_harness.html")
+    page.wait_for_timeout(900)
+
+    # 관리자 로그인
+    page.click("#btnAdmin")
+    page.wait_for_timeout(200)
+    page.fill("#loginEmail", "admin@example.com")
+    page.fill("#loginPass", "secret123")
+    page.click("#loginSubmit")
+    page.wait_for_timeout(900)
+    open_settings(page)
+
+    # 1) 인원별 회비 칸 (관리자만 보임)
+    check("개별 회비 칸 8개", page.locator("#memberNames .mfee").count() == 8,
+          page.locator("#memberNames .mfee").count())
+    check("개별 회비 placeholder", "기본" in (page.get_attribute("#mFee1", "placeholder") or ""),
+          page.get_attribute("#mFee1", "placeholder"))
+    page.fill("#mFee1", "30000")
+    page.dispatch_event("#mFee1", "change")
+    page.wait_for_timeout(900)
+    mems = page.evaluate("() => window.__MOCK__.rows('moim_members')")
+    hit = [m for m in mems if int(m["idx"]) == 1]
+    check("개별 회비 DB 저장(custom_fee)", bool(hit) and int(hit[0].get("custom_fee")) == 30000, hit)
+    check("개별 회비가 계산에 반영",
+          page.evaluate("() => window.__moim.view().months[11].rows[1].fee") == 30000,
+          page.evaluate("() => window.__moim.view().months[11].rows[1].fee"))
+    near("개별 회비 반영 후 잔액 +10,000",
+         page.inner_text("#balanceNum").replace(",", ""), 216000)
+
+    page.fill("#mFee1", "")
+    page.dispatch_event("#mFee1", "change")
+    page.wait_for_timeout(900)
+    mems = page.evaluate("() => window.__MOCK__.rows('moim_members')")
+    hit = [m for m in mems if int(m["idx"]) == 1]
+    check("개별 회비 비우면 null", bool(hit) and hit[0].get("custom_fee") is None, hit)
+    check("개별 회비 지우면 공통 회비",
+          page.evaluate("() => window.__moim.view().months[11].rows[1].fee") == 20000,
+          page.evaluate("() => window.__moim.view().months[11].rows[1].fee"))
+
+    # 2) 면제 버튼 (미납 회원 6번 = 오세훈)
+    page.click('[data-tab="monthly"]')
+    page.locator('[data-act="month"][data-m="12"]').click()
+    page.wait_for_timeout(200)
+    page.locator('#memberList .mbtn[data-i="6"]').click()
+    page.wait_for_timeout(250)
+    check("편집창에 면제 버튼", page.locator('#memberList [data-act="exempt"][data-i="6"]').count() == 1)
+    page.click('#memberList [data-act="exempt"][data-i="6"]')
+    page.wait_for_timeout(1000)
+    pays = page.evaluate("() => window.__MOCK__.rows('moim_payments')")
+    prow = [x for x in pays if int(x["member_idx"]) == 6 and int(x["month"]) == 12]
+    check("면제 DB 저장(exempt)", bool(prow) and prow[0].get("exempt") is True, prow)
+    check("면제 상태 표시",
+          page.evaluate("() => window.__moim.view().months[11].rows[6].status") == "exempt",
+          page.evaluate("() => window.__moim.view().months[11].rows[6].status"))
+    mrow = page.inner_text('#memberList .mrow[data-row="6"]')
+    check("면제 배지·표시", "면제" in mrow, mrow)
+    check("면제면 미납 인원 1명", page.evaluate("() => window.__moim.view().months[11].unpaidCount") == 1,
+          page.evaluate("() => window.__moim.view().months[11].unpaidCount"))
+    check("면제면 문자 대상에서 빠짐",
+          page.evaluate("() => window.__moim.view().months[11].rows[6].unpaid") == 0,
+          page.evaluate("() => window.__moim.view().months[11].rows[6].unpaid"))
+    check("면제 회원은 공지에 면제로",
+          "면제 1명" in page.inner_text("#noticeText"), page.inner_text("#noticeText")[:400])
+
+    # 면제 해제
+    dbg = page.evaluate("() => ({open: window.__moim.state().openIdx, html: document.getElementById('memberList').innerHTML.length, rows: document.querySelectorAll('#memberList .mrow').length})")
+    print("   [dbg]", dbg)
+    if page.locator('#memberList [data-act="exempt"][data-i="6"]').count() == 0:
+        page.locator('#memberList .mbtn[data-i="6"]').click()
+        page.wait_for_timeout(300)
+    check("면제 상태면 버튼이 '면제 해제'",
+          "면제 해제" in page.inner_text('#memberList [data-act="exempt"][data-i="6"]'),
+          page.inner_text('#memberList [data-act="exempt"][data-i="6"]'))
+    page.click('#memberList [data-act="exempt"][data-i="6"]')
+    page.wait_for_timeout(1000)
+    check("면제 해제 후 미납으로",
+          page.evaluate("() => window.__moim.view().months[11].rows[6].status") == "unpaid",
+          page.evaluate("() => window.__moim.view().months[11].rows[6].status"))
+    check("면제 해제 후 미납 2명", page.evaluate("() => window.__moim.view().months[11].unpaidCount") == 2,
+          page.evaluate("() => window.__moim.view().months[11].unpaidCount"))
+
+    # 3) 문자 발송 대상 계산 (가짜 RPC) — 면제한 달은 빠진다
+    page.evaluate("""() => {
+      const t = new Date();
+      const y = t.getFullYear(), m = t.getMonth() + 1;
+      window.__MOCK__.db.moim_settings[0].year = y;
+      window.__MOCK__.db.moim_settings[0].start_month = 1;
+      window.__MOCK__.db.moim_payments.push({ year: y, month: m, member_idx: 7, pay_day: null, actual_amount: null, exempt: true });
+      window.__MOCK__.db.moim_members.forEach(function (mm) { if (mm.idx === 6) mm.custom_fee = 30000; });
+    }""")
+    r = page.evaluate("""() => window.__MOCK__.unpaidTargets({p_year: new Date().getFullYear(), p_month: new Date().getMonth() + 1})""")
+    idxs = [int(t["member_idx"]) for t in (r.get("targets") or [])]
+    check("문자 RPC: 면제 회원 제외", 7 not in idxs, idxs)
+    due6 = [t for t in (r.get("targets") or []) if int(t["member_idx"]) == 6]
+    check("문자 RPC: 개별 회비 반영", bool(due6) and int(due6[0]["due"]) >= 30000, due6)
+
+    check("v7 화면 콘솔 오류 없음", not errs, errs[:4])
+    page.close()
+    os.remove(os.path.join(APP, "_harness.html"))
+
+
+def v7_fallback_checks(ctx, base):
+    """[36] 브라우저 · v7 전 DB — 면제·개별 회비는 안내만"""
+    print("\n[36] 브라우저 · v7 설정 전 폴백")
+    make_variant("_v7off.html", MOCK_CONFIG, mock=True,
+                 pre_script="window.__MOCK__.dropV7();")
+    page = ctx.new_page()
+    errs = []
+    page.on("console", lambda m: errs.append(m.text) if m.type == "error" else None)
+    page.on("pageerror", lambda e: errs.append("pageerror: " + str(e)))
+    page.goto(base + "/_v7off.html")
+    page.wait_for_timeout(1200)
+    check("v7 전: 콘솔 오류 없음", not errs, errs[:4])
+    check("v7 전: 장부는 그대로(8명)", page.locator("#memberList .mrow").count() == 8,
+          page.locator("#memberList .mrow").count())
+
+    page.click("#btnAdmin")
+    page.wait_for_timeout(200)
+    page.fill("#loginEmail", "admin@example.com")
+    page.fill("#loginPass", "secret123")
+    page.click("#loginSubmit")
+    page.wait_for_timeout(1000)
+    open_settings(page)
+    check("v7 전: 개별 회비 칸 숨김", page.locator("#memberNames .mfee").count() == 0,
+          page.locator("#memberNames .mfee").count())
+
+    page.click('[data-tab="monthly"]')
+    page.locator('[data-act="month"][data-m="12"]').click()
+    page.wait_for_timeout(200)
+    page.locator('#memberList .mbtn[data-i="6"]').click()
+    page.wait_for_timeout(250)
+    page.click('#memberList [data-act="exempt"][data-i="6"]')
+    page.wait_for_timeout(600)
+    check("v7 전: 면제는 v7 안내", "v7" in page.inner_text("#toast"), page.inner_text("#toast"))
+    check("v7 전: 상태는 그대로 미납",
+          page.evaluate("() => window.__moim.view().months[11].rows[6].status") == "unpaid",
+          page.evaluate("() => window.__moim.view().months[11].rows[6].status"))
+    check("v7 전: 콘솔 오류 없음(끝)", not errs, errs[:4])
+    page.close()
+    os.remove(os.path.join(APP, "_v7off.html"))
+
+
 def v8_fallback_checks(ctx, base):
     """[31] 브라우저 · v5 미실행 DB — 기본 이름·기본 규칙·공지/전화번호 안내"""
     print("\n[31] 브라우저 · v5 설정 전 폴백")
@@ -861,7 +1384,7 @@ def v8_fallback_checks(ctx, base):
 
     check("v5 전: 콘솔 오류 없음", not errs, errs[:4])
     check("v5 전: 오류 배너 없음", not page.is_visible("#errBanner"))
-    check("v5 전: 잔액 그대로 196,000", page.inner_text("#balanceNum").replace(",", "") == "196000",
+    check("v5 전: 잔액 그대로 206,000", page.inner_text("#balanceNum").replace(",", "") == "206000",
           page.inner_text("#balanceNum"))
     check("v5 전: 헤더 기본 이름", page.inner_text(".hd h1").strip() == "쎄리자 회비 장부")
     check("v5 전: noticesOk false", page.evaluate("() => window.__moim.state().noticesOk") is False)
@@ -869,7 +1392,7 @@ def v8_fallback_checks(ctx, base):
     check("v5 전: 보기 회원에게 공지는 '없음'", "아직 공지가 없어요" in page.inner_text("#noticeBox"),
           page.inner_text("#noticeBox")[:120])
     check("v5 전: 벌금은 기본 규칙", page.evaluate("() => window.__moim.rule().dueDay") == 5
-          and page.evaluate("() => window.__moim.rule().graceDay") == 7)
+          and page.evaluate("() => window.__moim.rule().graceDay") == 5)
 
     page.click("#btnAdmin")
     page.wait_for_timeout(200)
@@ -926,7 +1449,7 @@ def preview_checks(ctx, base):
     check("관리자 버튼 = 로그인", page.inner_text("#btnAdmin").strip() == "관리자 로그인", page.inner_text("#btnAdmin"))
 
     bal = page.inner_text("#balanceNum")
-    check("샘플 잔액 196,000", bal.replace(",", "") == "196000", bal)
+    check("샘플 잔액 206,000", bal.replace(",", "") == "206000", bal)
     check("명단 8명 렌더", page.locator("#memberList .mrow").count() == 8,
           page.locator("#memberList .mrow").count())
     check("지출 2건 렌더", page.locator("#expList .exrow").count() == 2,
@@ -1004,6 +1527,8 @@ def preview_checks(ctx, base):
     sms_core_checks(page)
     rule_core_checks(page)
     ledger_core_checks(page)
+    v9_core_checks(page)
+    v7_core_checks(page)
     check("미리보기 콘솔 오류 없음(전체)", not errs, errs[:4])
     page.close()
     os.remove(os.path.join(APP, "_preview.html"))
@@ -1027,7 +1552,7 @@ def remote_checks(ctx, base):
     check("보기 전용 배너 보임", page.is_visible("#roBanner"))
     check("이름이 DB 값(김민수)", "김민수" in page.inner_text("#memberList"), page.inner_text("#memberList")[:60])
     bal = page.inner_text("#balanceNum")
-    check("DB 잔액 196,000", bal.replace(",", "") == "196000", bal)
+    check("DB 잔액 206,000", bal.replace(",", "") == "206000", bal)
 
     # 잠금 상태에서 수정 시도 → DB 변화 없음
     before = page.evaluate("() => window.__MOCK__.rows('moim_payments').length")
@@ -1116,7 +1641,7 @@ def remote_checks(ctx, base):
     st = page.evaluate("() => window.__MOCK__.rows('moim_settings')[0]")
     check("설정 DB 저장(base_carry)", st["base_carry"] == 300000, st["base_carry"])
     page.wait_for_timeout(200)
-    check("설정 반영 후 잔액 갱신", page.inner_text("#balanceNum").replace(",", "") != "196000",
+    check("설정 반영 후 잔액 갱신", page.inner_text("#balanceNum").replace(",", "") != "206000",
           page.inner_text("#balanceNum"))
 
     # 로그아웃 → 다시 잠금
@@ -1270,12 +1795,12 @@ def kakao_core_checks(page):
     check("출금 건은 저장값 없음", pt[5] is None, pt[5])
 
     rc = got["recalc"]
-    check("수동 보정: 6일로 바꾸면 기준 20,000", rc["expected"] == 20000 and rc["diff"] == 5000, rc)
+    check("수동 보정: 6일로 바꾸면 기준 30,000(벌금 1단위)", rc["expected"] == 30000 and rc["diff"] == -5000, rc)
 
     s = got["sum"]
     check("요약: 입금 6건 135,000원", s["payCount"] == 6 and s["paySum"] == 135000, s)
     check("요약: 출금 1건 35,000원", s["expCount"] == 1 and s["expSum"] == 35000, s)
-    check("요약: 일치 4건 · 차액 2건", s["exact"] == 4 and s["manual"] == 2, s)
+    check("요약: 일치 2건 · 차액 4건", s["exact"] == 2 and s["manual"] == 4, s)
 
     p2 = got["p2"]
     check("CSV 머리글 인식", p2["format"] == "csv" and p2["header"] is not None, p2["format"])
@@ -2186,13 +2711,13 @@ def multi_deposit_checks(ctx, base):
     mine = sorted([t for t in rows if t["member_idx"] == 2], key=lambda t: t["tx_date"])
     check("카뱅 다건: 원장에 3건(옛 기록 1 + 새 2)", [t["tx_date"] for t in mine] ==
           ["2026-12-07", "2026-12-14", "2026-12-18"], mine)
-    check("카뱅 다건: 금액", [t["amount"] for t in mine] == [20000, 20000, 20000], mine)
+    check("카뱅 다건: 금액", [t["amount"] for t in mine] == [30000, 20000, 20000], mine)
     check("카뱅 다건: 출처", [t["source"] for t in mine] == ["legacy", "kakao", "kakao"],
           [t["source"] for t in mine])
     pays = page.evaluate("() => window.__MOCK__.rows('moim_payments')")
     row2 = [r for r in pays if r["member_idx"] == 2]
-    check("월별 회비 표 동기화(18일·60,000)", bool(row2) and row2[0]["pay_day"] == 18
-          and row2[0]["actual_amount"] == 60000, row2)
+    check("월별 회비 표 동기화(18일·70,000)", bool(row2) and row2[0]["pay_day"] == 18
+          and row2[0]["actual_amount"] == 70000, row2)
     exps = page.evaluate("() => window.__MOCK__.rows('moim_expenses')")
     check("카뱅 출금은 지출로(관련 회원 포함)", any(x["amount"] == 5000 and x.get("member_idx") == 2 for x in exps),
           [x for x in exps if x["amount"] == 5000])
@@ -2204,7 +2729,7 @@ def multi_deposit_checks(ctx, base):
           page.locator("#memMonthsBox .trow.in").count())
     check("개인별: 출금 1건 줄", page.locator("#memMonthsBox .trow.out").count() >= 1,
           page.locator("#memMonthsBox .trow.out").count())
-    check("개인별: 합계 60,000", "60,000" in body, body[:200])
+    check("개인별: 합계 70,000", "70,000" in body, body[:200])
 
     # 3) 같은 내역을 다시 불러오면 모두 중복 → 체크 해제
     page.click("#btnKakaoMem")
@@ -2623,7 +3148,7 @@ def fallback_checks(ctx, base):
     check("폴백: 실시간 연결", "실시간 연결됨" in page.inner_text("#statusText"), page.inner_text("#statusText"))
     check("폴백: 장부 렌더", page.locator("#memberList .mrow").count() == 8,
           page.locator("#memberList .mrow").count())
-    check("폴백: 잔액 그대로 196,000", page.inner_text("#balanceNum").replace(",", "") == "196000",
+    check("폴백: 잔액 그대로 206,000", page.inner_text("#balanceNum").replace(",", "") == "206000",
           page.inner_text("#balanceNum"))
     check("폴백: txnsOk=false", page.evaluate("() => window.__moim.state().txnsOk") is False)
     check("폴백: 마이그레이션 안내는 로그인 전 숨김", not page.is_visible("#migBanner"))
@@ -2723,7 +3248,7 @@ def xlsx_checks(ctx, base):
     check("헤더 흰 굵은 글씨", hdr.font.bold is True and hdr.font.color.rgb == "FFFFFFFF",
           (hdr.font.bold, hdr.font.color.rgb))
     check("엑셀 제목 셀에 모임 이름", str(s1.cell(1, 1).value).startswith("쎄리자 회비 장부"), s1.cell(1, 1).value)
-    check("엑셀 규칙 줄에 기본 구간", "8~14일 +1단위" in str(s1.cell(11, 2).value), s1.cell(11, 2).value)
+    check("엑셀 규칙 줄에 기본 구간", "6~14일 +1단위" in str(s1.cell(11, 2).value), s1.cell(11, 2).value)
     check("헤더 가운데 정렬", hdr.alignment.horizontal == "center", hdr.alignment.horizontal)
     check("헤더 얇은 테두리", hdr.border.left.style == "thin", hdr.border.left.style)
 
@@ -2795,7 +3320,7 @@ def xlsx_checks(ctx, base):
     for r in range(4, v4.max_row + 1):
         if v4.cell(r, 5).value == "입금" and isinstance(v4.cell(r, 7).value, (int, float)):
             in_total += v4.cell(r, 7).value
-    check("개인별 입금 합계 140,000", in_total == 140000, in_total)
+    check("개인별 입금 합계 150,000", in_total == 150000, in_total)
     check("엑셀 화면 콘솔 오류 없음", not errs, errs[:4])
 
     page.close()
@@ -2887,7 +3412,7 @@ def live_check(ctx, base):
         body = page.eval_on_selector("#errBanner", "el => el.textContent")
         check("표 없음 안내 (SQL 실행 안내)", "supabase-setup.sql" in body, body[:120])
         check("표 없을 때 샘플로 렌더(크래시 없음)",
-              page.inner_text("#balanceNum").replace(",", "") == "196000", page.inner_text("#balanceNum"))
+              page.inner_text("#balanceNum").replace(",", "") == "206000", page.inner_text("#balanceNum"))
         check("상태줄: 설정 필요", "설정" in page.inner_text("#statusText"), page.inner_text("#statusText"))
     else:
         check("실데이터 로드 (오류 배너 없음)", not page.is_visible("#errBanner"),
@@ -3194,7 +3719,10 @@ GROUPS = {
     "kakao": lambda c, b: kakao_ui_checks(c, b),
     "sms": lambda c, b: sms_ui_checks(c, b),
     "v8admin": lambda c, b: v8_ui_checks(c, b),
+    "v9": lambda c, b: v9_ui_checks(c, b),
     "v8fallback": lambda c, b: v8_fallback_checks(c, b),
+    "v7": lambda c, b: v7_ui_checks(c, b),
+    "v7fallback": lambda c, b: v7_fallback_checks(c, b),
     "memberprev": lambda c, b: member_ui_preview_checks(c, b),
     "year": lambda c, b: year_ui_checks(c, b),
     "yearadmin": lambda c, b: year_admin_checks(c, b),

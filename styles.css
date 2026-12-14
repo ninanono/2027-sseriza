@@ -240,6 +240,8 @@ table.led .dim { color: var(--ink3); }
 .s-unpaidSoon { --chipfg: var(--us); --chipbg: var(--us-bg); --chipbd: var(--us-bd); }
 .s-planned { --chipfg: var(--pl); --chipbg: var(--pl-bg); --chipbd: var(--pl-bd); }
 .s-excluded { --chipfg: var(--ex); --chipbg: var(--ex-bg); --chipbd: var(--ex-bd); }
+/* 면제(미납 아님) — 차분한 청록 회색 */
+.s-exempt { --chipfg: #4f7a72; --chipbg: rgba(79,122,114,.10); --chipbd: rgba(79,122,114,.32); }
 
 /* ---------- 명단(월별 회비) ---------- */
 .mrow { border-top: 1px solid var(--line2); }
@@ -727,6 +729,12 @@ p.set-note.rule-note { padding: 6px 0 8px; }
 
 /* ---------- 명단 전화번호 ---------- */
 .names .mphone { margin-top: 4px; font-size: 12px; padding: 6px 8px; font-family: var(--mono); }
+/* 인원별 회비 — 비우면 공통 회비 */
+.names .mfee {
+  margin-top: 4px; font-size: 12px; padding: 6px 8px; font-family: var(--mono);
+  max-width: 132px; background: var(--card2, transparent); text-align: right;
+}
+.edit .acts .btn.on { border-color: #4f7a72; color: #4f7a72; }
 
 /* ---------- 문자 발송 ---------- */
 #smsSendBox .sms-body { padding: 4px 13px 13px; }

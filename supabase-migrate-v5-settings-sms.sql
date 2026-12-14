@@ -14,8 +14,8 @@
 --   1) moim_settings 에 칸 추가
 --        · title      모임 이름 (기본 '쎄리자 회비 장부')
 --        · due_day    납부 기한 일 (기본 5)
---        · grace_day  유예 마감 일 (기본 7 · 기한일과 같거나 앞이면 유예 없음)
---        · tiers      연체 구간 [{fromDay, units}, ...] (기본 8/15/22/29일 1~4단위)
+--        · grace_day  유예 마감 일 (기본 5 = 기한일과 같음 → 유예 없음 · 기한일과 같거나 앞이면 유예 없음)
+--        · tiers      연체 구간 [{fromDay, units}, ...] (기본 6/15/22/29일 1~4단위)
 --   2) 표 두 개 추가
 --        · moim_notices          공지 (누구나 읽기 · 관리자만 쓰기)
 --        · moim_member_contacts  회원 전화번호 (아무도 직접 못 읽는다 · 관리자만 함수로)
@@ -50,11 +50,11 @@ alter table public.moim_settings
   add column if not exists due_day int not null default 5 check (due_day between 1 and 31);
 
 alter table public.moim_settings
-  add column if not exists grace_day int not null default 7 check (grace_day between 0 and 31);
+  add column if not exists grace_day int not null default 5 check (grace_day between 0 and 31);
 
 alter table public.moim_settings
   add column if not exists tiers jsonb not null default
-    '[{"fromDay":8,"units":1},{"fromDay":15,"units":2},{"fromDay":22,"units":3},{"fromDay":29,"units":4}]'::jsonb;
+    '[{"fromDay":6,"units":1},{"fromDay":15,"units":2},{"fromDay":22,"units":3},{"fromDay":29,"units":4}]'::jsonb;
 
 
 -- ============================================================================
@@ -402,7 +402,7 @@ begin
   v_fee   := coalesce(v_fee, 20000);
   v_unit  := coalesce(v_unit, 10000);
   v_due   := coalesce(v_due, 5);
-  v_grace := coalesce(v_grace, 7);
+  v_grace := coalesce(v_grace, 5);
   v_tiers := coalesce(v_tiers, '[]'::jsonb);
 
   -- 집계 시작 월보다 앞선 달은 미납이 아니다

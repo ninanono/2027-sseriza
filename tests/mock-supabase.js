@@ -12,8 +12,8 @@
   var DB = {
     moim_settings: [{
       id: 1, year: 2026, start_month: 12, base_carry: 120000, fee: 20000, unit: 10000, ref_date: null,
-      title: '쎄리자 회비 장부', due_day: 5, grace_day: 7,
-      tiers: [{ fromDay: 8, units: 1 }, { fromDay: 15, units: 2 }, { fromDay: 22, units: 3 }, { fromDay: 29, units: 4 }]
+      title: '쎄리자 회비 장부', due_day: 5, grace_day: 5,
+      tiers: [{ fromDay: 6, units: 1 }, { fromDay: 15, units: 2 }, { fromDay: 22, units: 3 }, { fromDay: 29, units: 4 }]
     }],
     moim_members: [
       { idx: 0, name: '김민수' }, { idx: 1, name: '박지훈' }, { idx: 2, name: '이서연' }, { idx: 3, name: '최동현' },
@@ -49,6 +49,8 @@
 
   /* v5 를 아직 안 만든 DB 흉내용 */
   var v5Off = false;
+  /* v7(exempt · custom_fee)을 아직 안 만든 DB 흉내용 */
+  var v7Off = false;
 
   var missing = {};            /* 표가 없는 상황을 흉내 낼 때 */
 
@@ -91,7 +93,7 @@
     var y = args.p_year ? Math.round(Number(args.p_year)) : t.y;
     var m = args.p_month ? Math.round(Number(args.p_month)) : t.m;
     var rule = C ? C.normRule({ dueDay: st.due_day, graceDay: st.grace_day, tiers: st.tiers })
-                 : { dueDay: 5, graceDay: 7, tiers: [] };
+                 : { dueDay: 5, graceDay: 5, tiers: [] };
     var fee = Math.round(Number(st.fee || 20000));
     var unit = Math.round(Number(st.unit || 10000));
     var start = Math.round(Number(st.start_month || 1));
@@ -117,8 +119,11 @@
       } else if (pay && pay.pay_day !== null && pay.pay_day !== undefined) {
         day = Math.round(Number(pay.pay_day));
       }
+      var memFee = (mem.custom_fee === null || mem.custom_fee === undefined)
+        ? fee : Math.max(0, Math.round(Number(mem.custom_fee)));
+      if (pay && pay.exempt) return;             /* 면제한 달은 미납 아님 */
       var units = C ? C.penaltyUnits(day, elapsed, rule) : 0;
-      var total = fee + units * unit;
+      var total = memFee + units * unit;
       var paid;
       if (ins.length) paid = ins.reduce(function (a, x) { return a + Math.round(Number(x.amount)); }, 0);
       else if (pay && pay.actual_amount !== null && pay.actual_amount !== undefined) paid = Math.round(Number(pay.actual_amount));
@@ -170,6 +175,17 @@
       if (isMissing(table)) return missingError(table);
       var rows = DB[table] || (DB[table] = []);
 
+      /* v7 전 DB: exempt · custom_fee 칸이 없다 */
+      if (q.type === 'select' && v7Off) {
+        var cols = String(q.cols || '');
+        if (table === 'moim_payments' && /\bexempt\b/.test(cols)) {
+          return { data: null, error: { code: '42703', message: 'column moim_payments.exempt does not exist' } };
+        }
+        if (table === 'moim_members' && /\bcustom_fee\b/.test(cols)) {
+          return { data: null, error: { code: '42703', message: 'column moim_members.custom_fee does not exist' } };
+        }
+      }
+
       if (q.type !== 'select' && !session) {
         return { data: null, error: { code: '42501', message: 'new row violates row-level security policy for table "' + table + '"' } };
       }
@@ -185,6 +201,12 @@
             delete c2.title; delete c2.due_day; delete c2.grace_day; delete c2.tiers;
             return c2;
           });
+        }
+        if (v7Off && table === 'moim_payments') {
+          out = out.map(function (r) { var c2 = clone(r); delete c2.exempt; return c2; });
+        }
+        if (v7Off && table === 'moim_members') {
+          out = out.map(function (r) { var c2 = clone(r); delete c2.custom_fee; return c2; });
         }
         if (q.order) {
           var c = q.order.c, asc = q.order.asc;
@@ -249,7 +271,7 @@
     }
 
     var api = {
-      select: function () { return api; },
+      select: function (cols) { q.cols = (cols === undefined || cols === null) ? '*' : cols; return api; },
       eq: function (c, v) { q.filters.push(function (r) { return String(r[c]) === String(v); }); return api; },
       neq: function (c, v) { q.filters.push(function (r) { return String(r[c]) !== String(v); }); return api; },
       gte: function (c, v) { q.filters.push(function (r) { return Number(r[c]) >= Number(v); }); return api; },
@@ -458,6 +480,9 @@
     /* v5(제목 · 벌금 규칙 · 공지 · 전화번호)를 아직 안 만든 DB */
     dropV5: function () { v5Off = true; notify('moim_settings', 'UPDATE'); },
     restoreV5: function () { v5Off = false; notify('moim_settings', 'UPDATE'); },
+    /* v7(면제 · 인원별 회비)을 아직 안 만든 DB */
+    dropV7: function () { v7Off = true; notify('moim_payments', 'UPDATE'); },
+    restoreV7: function () { v7Off = false; notify('moim_payments', 'UPDATE'); },
     unpaidTargets: function (args) { return clone(unpaidTargets(args || {})); },
     pendingNotice: function () { return clone(pendingNotice()); },
     /* v4 전 "idx 0~7" 제약을 흉내 낸다 (인원 추가 실패 안내 확인용) */

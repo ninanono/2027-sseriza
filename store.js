@@ -75,8 +75,8 @@
         try { tiers = JSON.parse(st.tiers); } catch (e) { tiers = null; }
       }
     }
-    if (due !== null) out.dueDay = Math.round(C.num(due, 5));
-    if (grace !== null) out.graceDay = Math.round(C.num(grace, 7));
+    if (due !== null) out.dueDay = Math.round(C.num(due, C.DEFAULT_RULE.dueDay));
+    if (grace !== null) out.graceDay = Math.round(C.num(grace, C.DEFAULT_RULE.graceDay));
     if (tiers) out.tiers = tiers;
     return out;
   }
@@ -168,6 +168,7 @@
     };
 
     var members = [];
+    var memberFees = [];
     var memberRows = (rows.members || []);
     var maxIdx = -1;
     memberRows.forEach(function (m) {
@@ -177,11 +178,15 @@
     /* 명단 수는 DB에 있는 사람 수를 그대로 따른다 (비어 있으면 8명 샘플 명단) */
     var count = memberRows.length ? Math.max(1, maxIdx + 1) : 8;
     for (var i = 0; i < count; i++) members.push('회원 ' + (i + 1));
+    for (var fi = 0; fi < count; fi++) memberFees.push(null);
     memberRows.forEach(function (m) {
       var idx = Math.round(C.num(m.idx, -1));
       if (idx < 0) return;
       var nm = String(m.name == null ? '' : m.name).trim();
       if (nm) members[idx] = nm;
+      /* 인원별 회비 (v7 custom_fee) — 없거나 비면 null = 공통 회비 */
+      var cf = m.custom_fee;
+      memberFees[idx] = (cf === null || cf === undefined || cf === '') ? null : Math.max(0, Math.round(C.num(cf, 0)));
     });
 
     var payments = {};
@@ -193,8 +198,9 @@
       var d = (p.pay_day === null || p.pay_day === undefined) ? null : Math.round(C.num(p.pay_day, 0));
       if (d !== null && (d < 1 || d > 31)) d = null;
       var a = (p.actual_amount === null || p.actual_amount === undefined) ? null : Math.max(0, C.num(p.actual_amount, 0));
-      if (d === null && a === null) return;
-      payments[C.payKey(y, mo, idx)] = { d: d, a: a };
+      var e = !!p.exempt;                       /* 관리자가 '면제(미납 아님)'로 표시 */
+      if (d === null && a === null && !e) return;
+      payments[C.payKey(y, mo, idx)] = { d: d, a: a, e: e };
     });
 
     var expenses = (rows.expenses || []).map(function (x) {
@@ -237,6 +243,7 @@
     return {
       settings: settings,
       members: members,
+      memberFees: memberFees,
       payments: payments,
       expenses: expenses,
       txns: txns,
@@ -288,6 +295,8 @@
     var contactsSupported = false;
     var titleSupported = false;
     var ruleSupported = false;
+    var exemptSupported = true;    /* moim_payments.exempt (v7) */
+    var feeSupported = true;       /* moim_members.custom_fee (v7) */
 
     function emitAuth() {
       if (hooks.onAuth) hooks.onAuth(!!session, (session && session.user && session.user.email) || '');
@@ -301,6 +310,27 @@
     function needAdmin() {
       if (!session) return Promise.reject(new Error('관리자 로그인이 필요해요'));
       return null;
+    }
+
+    /* v7 칸(exempt · custom_fee)이 있는지 한 번만 확인한다.
+       없으면 그 칸은 보내지 않고, 화면에는 v7 안내를 띄운다. */
+    function probeV7() {
+      function has(req) {
+        try {
+          return Promise.resolve(req).then(function (r) {
+            if (r && r.error) return false;
+            return true;
+          }, function () { return false; });
+        } catch (e) { return Promise.resolve(false); }
+      }
+      return Promise.all([
+        has(client.from(T.payments).select('exempt').limit(1)),
+        has(client.from(T.members).select('custom_fee').limit(1))
+      ]).then(function (ok) {
+        exemptSupported = !!ok[0];
+        feeSupported = !!ok[1];
+        return { exempt: exemptSupported, customFee: feeSupported };
+      }, function () { return { exempt: false, customFee: false }; });
     }
 
     function load() {
@@ -324,7 +354,8 @@
         client.from(T.expenses).select('*').order('spent_on', { ascending: false }),
         txReq,
         noticeReq,
-        loadContacts()
+        loadContacts(),
+        probeV7()
       ]).then(function (res) {
         var out = res.slice(0, 4).map(check);
         var tr = res[4] || {};
@@ -402,8 +433,8 @@
       if ('dueDay' in patch || 'graceDay' in patch || 'tiers' in patch) {
         if (!ruleSupported) return Promise.reject(v5Missing('납부 기한·벌금 규칙'));
         var nr = C.normRule({
-          dueDay: ('dueDay' in patch) ? patch.dueDay : (patch.rule ? patch.rule.dueDay : 5),
-          graceDay: ('graceDay' in patch) ? patch.graceDay : (patch.rule ? patch.rule.graceDay : 7),
+          dueDay: ('dueDay' in patch) ? patch.dueDay : (patch.rule ? patch.rule.dueDay : C.DEFAULT_RULE.dueDay),
+          graceDay: ('graceDay' in patch) ? patch.graceDay : (patch.rule ? patch.rule.graceDay : C.DEFAULT_RULE.graceDay),
           tiers: ('tiers' in patch) ? patch.tiers : (patch.rule ? patch.rule.tiers : null)
         });
         row.due_day = nr.dueDay;
@@ -495,19 +526,48 @@
       var d = (pay && pay.d !== null && pay.d !== undefined && pay.d !== '') ? Math.round(C.num(pay.d, 0)) : null;
       if (d !== null && (d < 1 || d > 31)) d = null;
       var a = (pay && pay.a !== null && pay.a !== undefined && pay.a !== '') ? Math.max(0, C.num(pay.a, 0)) : null;
+      var e = !!(pay && pay.e);                    /* 면제 (v7) */
 
-      if (d === null && a === null) {
+      if (e && !exemptSupported) {
+        return Promise.reject(new Error('면제는 Supabase에 v7 설정이 필요해요. SQL Editor에서 supabase-migrate-v7-exempt.sql 을 한 번 실행해 주세요.'));
+      }
+      if (d === null && a === null && !e) {
         return client.from(T.payments).delete()
           .match({ year: year, month: month, member_idx: idx }).then(check);
       }
-      return client.from(T.payments).upsert({
+      var row = {
         year: year,
         month: month,
         member_idx: idx,
         pay_day: d,
         actual_amount: a,
         updated_at: new Date().toISOString()
-      }, { onConflict: 'year,month,member_idx' }).then(check);
+      };
+      if (exemptSupported) row.exempt = e;
+      return client.from(T.payments).upsert(row, { onConflict: 'year,month,member_idx' }).then(check);
+    }
+
+    /* 인원별 월 회비 (v7 custom_fee) — 비우면 null 로 저장해 공통 회비를 따른다 */
+    function saveMemberFee(idx, name, fee) {
+      var no = needAdmin(); if (no) return no;
+      if (!feeSupported) {
+        return Promise.reject(new Error('개별 회비는 Supabase에 v7 설정이 필요해요. SQL Editor에서 supabase-migrate-v7-exempt.sql 을 한 번 실행해 주세요.'));
+      }
+      var i = Math.round(C.num(idx, -1));
+      if (i < 0) return Promise.reject(new Error('없는 회원 번호예요'));
+      var v = (fee === null || fee === undefined || String(fee).trim() === '') ? null : Math.max(0, Math.round(C.num(fee, 0)));
+      return client.from(T.members).upsert({
+        idx: i,
+        name: String(name == null ? '' : name).trim() || ('회원 ' + (i + 1)),
+        custom_fee: v,
+        updated_at: new Date().toISOString()
+      }, { onConflict: 'idx' }).then(function (r) {
+        if (r && r.error) {
+          var msg = memberLimitMessage(r.error);
+          throw new Error(msg || errText(r.error));
+        }
+        return r ? r.data : null;
+      });
     }
 
     function saveExpense(x) {
@@ -567,8 +627,19 @@
             if (p && p.d > maxDay) maxDay = p.d;
           });
           if (!rows.length) {
-            return client.from(T.payments).delete()
-              .match({ year: year, month: month, member_idx: idx }).then(check);
+            /* 면제 표시는 지우지 않는다 (입금이 없어도 '면제' 는 남긴다) */
+            return client.from(T.payments).select('*')
+              .match({ year: year, month: month, member_idx: idx }).then(function (pr) {
+                var cur = (check(pr) || [])[0] || null;
+                if (cur && cur.exempt) {
+                  var keep = { year: year, month: month, member_idx: idx, pay_day: null, actual_amount: null,
+                    updated_at: new Date().toISOString() };
+                  if (exemptSupported) keep.exempt = true;
+                  return client.from(T.payments).upsert(keep, { onConflict: 'year,month,member_idx' }).then(check);
+                }
+                return client.from(T.payments).delete()
+                  .match({ year: year, month: month, member_idx: idx }).then(check);
+              });
           }
           return client.from(T.payments).upsert({
             year: year,
@@ -750,7 +821,13 @@
         }
       }
       return saveSettings(patch).then(function () {
-        return Promise.all(state.members.map(function (nm, i) { return saveMember(i, nm); }));
+        return Promise.all(state.members.map(function (nm, i) {
+          return Promise.resolve(saveMember(i, nm)).then(function () {
+            if (!feeSupported) return null;
+            var mf = (state.memberFees && state.memberFees[i] !== undefined) ? state.memberFees[i] : null;
+            return saveMemberFee(i, nm, mf);
+          });
+        }));
       }).then(function () {
         return client.from(T.payments).delete().gte('year', 1900).then(check);
       }).then(function () {
@@ -761,8 +838,11 @@
           var v = state.payments[k] || {};
           var d = (v.d === null || v.d === undefined) ? null : Math.round(C.num(v.d, 0));
           var a = (v.a === null || v.a === undefined) ? null : Math.max(0, C.num(v.a, 0));
-          if (d === null && a === null) return;
-          rows.push({ year: +m[1], month: +m[2], member_idx: +m[3], pay_day: d, actual_amount: a });
+          var e = !!v.e;
+          if (d === null && a === null && !e) return;
+          var row = { year: +m[1], month: +m[2], member_idx: +m[3], pay_day: d, actual_amount: a };
+          if (exemptSupported) row.exempt = e;
+          rows.push(row);
         });
         if (!rows.length) return null;
         return client.from(T.payments).insert(rows).then(check);
@@ -920,6 +1000,7 @@
       addMember: addMember,
       removeMember: removeMember,
       savePayment: savePayment,
+      saveMemberFee: saveMemberFee,
       saveExpense: saveExpense,
       deleteExpense: deleteExpense,
       savePayments: savePayments,
@@ -942,6 +1023,8 @@
       contactsSupported: function () { return contactsSupported; },
       titleSupported: function () { return titleSupported; },
       ruleSupported: function () { return ruleSupported; },
+      exemptSupported: function () { return exemptSupported; },
+      feeSupported: function () { return feeSupported; },
       replaceAll: replaceAll,
       subscribe: subscribe,
       unsubscribe: unsubscribe,
@@ -992,6 +1075,7 @@
       signOut: function () { return Promise.resolve(null); },
       saveSettings: readOnly,
       saveMember: readOnly,
+      saveMemberFee: readOnly,
       addMember: readOnly,
       removeMember: readOnly,
       savePayment: readOnly,
@@ -1020,6 +1104,8 @@
       replaceAll: readOnly,
       subscribe: function () {},
       unsubscribe: function () {},
+      exemptSupported: function () { return true; },
+      feeSupported: function () { return true; },
       isAdmin: function () { return false; }
     };
   }

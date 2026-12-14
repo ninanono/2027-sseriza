@@ -13,7 +13,7 @@
 --                    전화번호 표는 아무도 직접 읽지 못하고 관리자 로그인 함수로만
 --   · 실시간       : 바뀐 내용이 접속한 모든 사람 화면에 바로 반영
 --   · 초기값       : 2026년 · 12월 시작 · 회비 20,000원 · 벌금 10,000원 · 회원 1~8
---                    · 납부 기한 5일 · 유예 7일 · 연체 8/15/22/29일 1~4단위 · 이름 '쎄리자 회비 장부'
+--                    · 납부 기한 5일 · 유예 없음(6일부터 연체) · 연체 6/15/22/29일 1~4단위 · 이름 '쎄리자 회비 장부'
 --   · 문자 자동입력 : 카뱅 문자(SMS)를 받아 장부에 넣는 함수 3개 (계좌 0273 · 카드 2687)
 --   · v5 기능      : 모임 이름 · 납부 기한/벌금 규칙 · 공지(발송 대상 고르기) ·
 --                    전화번호(비공개) · 미납자/공지 문자 자동화 함수 5개
@@ -41,9 +41,9 @@ create table if not exists public.moim_settings (
   ref_date    date,                               -- 기준일 (비어 있으면 앱이 오늘 날짜 사용)
   title       text   not null default '쎄리자 회비 장부',   -- 모임 이름 (앱에서 수정)
   due_day     int    not null default 5 check (due_day between 1 and 31),       -- 납부 기한 일
-  grace_day   int    not null default 7 check (grace_day between 0 and 31),     -- 유예 마감 일
+  grace_day   int    not null default 5 check (grace_day between 0 and 31),     -- 유예 마감 일 (기한일과 같으면 유예 없음)
   tiers       jsonb  not null default                                          -- 연체 구간
-    '[{"fromDay":8,"units":1},{"fromDay":15,"units":2},{"fromDay":22,"units":3},{"fromDay":29,"units":4}]'::jsonb,
+    '[{"fromDay":6,"units":1},{"fromDay":15,"units":2},{"fromDay":22,"units":3},{"fromDay":29,"units":4}]'::jsonb,
   extra_years jsonb  not null default '[]'::jsonb,                           -- 기록이 없어도 연도 탭에 남길 해
   updated_at  timestamptz not null default now(),
   constraint moim_settings_single_row check (id = 1)
@@ -53,6 +53,7 @@ create table if not exists public.moim_settings (
 create table if not exists public.moim_members (
   idx        int primary key check (idx >= 0),
   name       text not null check (char_length(name) between 1 and 24),
+  custom_fee int check (custom_fee >= 0),            -- 인원별 월 회비 (null = 공통 회비)
   updated_at timestamptz not null default now()
 );
 
@@ -63,6 +64,7 @@ create table if not exists public.moim_payments (
   member_idx    int    not null check (member_idx >= 0),
   pay_day       int    check (pay_day between 1 and 31),   -- null = 미납
   actual_amount bigint check (actual_amount >= 0),          -- null = 자동 계산액
+  exempt        boolean not null default false,             -- 관리자가 '면제'(미납 아님)로 표시한 달
   updated_at    timestamptz not null default now(),
   primary key (year, month, member_idx)
 );
@@ -941,6 +943,8 @@ declare
   v_mo        int;
   v_ref_day   int;
   v_pay       int;
+  v_exempt    boolean;
+  v_mem_fee   bigint;
   v_units     int;
   v_total     bigint;
   v_paid      bigint;
@@ -1002,7 +1006,7 @@ begin
   v_fee   := coalesce(v_fee, 20000);
   v_unit  := coalesce(v_unit, 10000);
   v_due   := coalesce(v_due, 5);
-  v_grace := coalesce(v_grace, 7);
+  v_grace := coalesce(v_grace, 5);
   v_tiers := coalesce(v_tiers, '[]'::jsonb);
 
   -- 집계 시작(2027년 1월)보다 앞선 연·월은 미납이 아니다 (2026년은 탭에만 남는다)
@@ -1016,10 +1020,12 @@ begin
   end if;
 
   for v_m in
-    select m.idx as idx, m.name as name
+    select m.idx as idx, m.name as name, m.custom_fee as custom_fee
       from public.moim_members m
      order by m.idx
   loop
+    -- 이 회원의 월 회비 (인원별 회비가 있으면 그 금액)
+    v_mem_fee   := coalesce(v_m.custom_fee, v_fee);
     v_sum_due   := 0;
     v_sum_paid  := 0;
     v_short_sum := 0;
@@ -1064,6 +1070,22 @@ begin
            and p.member_idx = v_m.idx;
       end if;
 
+      -- 면제한 달 (관리자가 '면제 · 미납 아님'으로 표시) → 청구·미납·문자 대상에서 뺀다
+      v_exempt := false;
+      select p.exempt
+        into v_exempt
+        from public.moim_payments p
+       where p.year = v_yr
+         and p.month = v_mo
+         and p.member_idx = v_m.idx;
+      if coalesce(v_exempt, false) then
+        v_units := 0;
+        v_total := 0;
+        v_short := 0;
+        v_cur := (v_cur + interval '1 month')::date;
+        continue;
+      end if;
+
       -- 벌금 단위 (기한·유예 안이면 0, 지났으면 그 날에 맞는 구간의 단위)
       v_units := 0;
       if v_pay is null then
@@ -1085,7 +1107,7 @@ begin
       end if;
       v_units := coalesce(v_units, 0);
 
-      v_total := v_fee + (v_units::bigint * v_unit);
+      v_total := v_mem_fee + (v_units::bigint * v_unit);
 
       -- 낸 돈 (원장 입금 합계 → 없으면 월별 회비의 실제 입금액 → 입금일만 있으면 자동 계산액)
       v_cnt  := 0;
@@ -1122,7 +1144,7 @@ begin
         v_months := v_months || jsonb_build_array(jsonb_build_object(
           'year',    v_yr,
           'month',   v_mo,
-          'fee',     v_fee,
+          'fee',     v_mem_fee,
           'units',   v_units,
           'penalty', v_units::bigint * v_unit,
           'due',     v_total,

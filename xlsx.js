@@ -37,6 +37,7 @@
     '미납':     { bg: 'FFFBE6E3', fg: 'FFA9382C' },
     '미납중':   { bg: 'FFECEEF1', fg: 'FF5F6874' },
     '예정':     { bg: 'FFF0F2F4', fg: 'FF8D959F' },
+    '면제':     { bg: 'FFEDF4F1', fg: 'FF4F7A72' },
     '제외':     { bg: 'FFFFFFFF', fg: 'FF8D959F' }
   };
 
@@ -372,21 +373,21 @@
         put(ws, row, 1, v.year, { align: 'center', fill: band, numFmt: '0' });
         put(ws, row, 2, mon.month, { align: 'center', fill: band, numFmt: '0' });
         put(ws, row, 3, members[ri], { bold: true, fill: band });
-        if (w.day === null || st === '제외') put(ws, row, 4, '', { align: 'center', fill: band });
+        if (w.day === null || st === '제외' || st === '면제') put(ws, row, 4, '', { align: 'center', fill: band });
         else put(ws, row, 4, w.day, { align: 'center', fill: band, numFmt: '0"일"' });
 
         put(ws, row, 5, {
-          formula: 'IF($I' + row + '="제외",0,\'' + S1 + '\'!$B$8)',
+          formula: 'IF(OR($I' + row + '="제외",$I' + row + '="면제"),0,\'' + S1 + '\'!$B$8)',
           result: Math.round(w.fee)
         }, { align: 'right', numFmt: MONEY, fill: band });
         put(ws, row, 6, {
-          formula: 'IF($I' + row + '="제외",0,$M' + row + '*\'' + S1 + '\'!$B$9)',
+          formula: 'IF(OR($I' + row + '="제외",$I' + row + '="면제"),0,$M' + row + '*\'' + S1 + '\'!$B$9)',
           result: Math.round(w.penalty)
         }, { align: 'right', numFmt: MONEY, fill: band });
         put(ws, row, 7, { formula: '$E' + row + '+$F' + row, result: Math.round(w.total) },
           { align: 'right', numFmt: MONEY, bold: true, fill: band });
         put(ws, row, 8, {
-          formula: 'IF($I' + row + '="제외",0,IF($J' + row + '<$G' + row + ',$G' + row + '-$J' + row + ',0))',
+          formula: 'IF(OR($I' + row + '="제외",$I' + row + '="면제"),0,IF($J' + row + '<$G' + row + ',$G' + row + '-$J' + row + ',0))',
           result: Math.round(w.unpaid)
         }, { align: 'right', numFmt: MONEY, fill: band });
         put(ws, row, 9, st, {
