@@ -69,26 +69,128 @@
 
   function payKey(year, m, i) { return year + '_' + m + '_' + i; }
 
-  /* ---------- 벌금 규칙 (엑셀 수식과 동일) ----------
+  /* ---------- 벌금 규칙 (기본값은 엑셀 수식과 동일) ----------
      입금일이 있으면 입금일 기준, 없으면(미납) 기준일 경과일 기준.
      1~7일 0원 / 8~14일 1단위 / 15~21일 2단위 / 22~28일 3단위 / 29일 이후·미납 4단위
      경과일 = 기준일 - 그 달 1일  → 8일이 되면 7, 15일이 되면 14 …
+
+     관리자가 [기본 설정 · 명단]에서 규칙을 바꿀 수 있다.
+       rule = { dueDay: 5, graceDay: 7, tiers: [{fromDay: 8, units: 1}, …] }
+       · dueDay  : 납부 기한 일 (이날까지 내면 0원)
+       · graceDay: 유예 마감 일 (dueDay < day <= graceDay 도 0원)
+                   graceDay <= dueDay 이면 유예 없음 → dueDay 다음 날부터 연체
+       · tiers   : fromDay 이상이면 units 단위의 벌금 (가장 큰 fromDay 가 이긴다)
+     rule 을 주지 않으면 위 기본값과 100% 같게 계산된다.
   ---------------------------------------------------- */
-  function penaltyUnits(payDay, elapsed) {
-    var d = (payDay === null || payDay === undefined || payDay === '') ? null : Number(payDay);
-    if (d === null || !isFinite(d) || d <= 0) {
-      if (elapsed < 7) return 0;
-      if (elapsed < 14) return 1;
-      if (elapsed < 21) return 2;
-      if (elapsed < 28) return 3;
-      return 4;
+
+  var DEFAULT_RULE = {
+    dueDay: 5,
+    graceDay: 7,
+    tiers: [
+      { fromDay: 8, units: 1 },
+      { fromDay: 15, units: 2 },
+      { fromDay: 22, units: 3 },
+      { fromDay: 29, units: 4 }
+    ]
+  };
+
+  function copyTiers(list) {
+    return list.map(function (t) { return { fromDay: t.fromDay, units: t.units }; });
+  }
+
+  /* 규칙을 항상 쓸 수 있는 모양으로 다듬는다 (오름차순 정렬 · 같은 날짜는 뒤 값) */
+  function normRule(rule) {
+    var has = !!(rule && typeof rule === 'object');
+    var src = has ? rule : DEFAULT_RULE;
+    var due = Math.round(num(src.dueDay, 5));
+    var grace = Math.round(num(src.graceDay, 7));
+    if (!(due >= 1 && due <= 31)) due = 5;
+    if (!(grace >= 0 && grace <= 31)) grace = 7;
+
+    var list = Array.isArray(src.tiers) ? src.tiers : DEFAULT_RULE.tiers;
+    var out = [];
+    for (var i = 0; i < list.length; i++) {
+      var t = list[i] || {};
+      var f = Math.round(num(t.fromDay, 0));
+      var u = Math.round(num(t.units, 0));
+      if (!(f >= 1 && f <= 31)) continue;
+      if (!(u >= 0)) continue;
+      if (u > 99) u = 99;
+      out.push({ fromDay: f, units: u });
     }
-    if (d <= 5) return 0;
-    if (d <= 7) return 0;
-    if (d <= 14) return 1;
-    if (d <= 21) return 2;
-    if (d <= 28) return 3;
-    return 4;
+    out.sort(function (a, b) { return a.fromDay - b.fromDay; });
+    var rows = [];
+    for (var j = 0; j < out.length; j++) {
+      if (rows.length && rows[rows.length - 1].fromDay === out[j].fromDay) rows[rows.length - 1] = out[j];
+      else rows.push(out[j]);
+    }
+    return { dueDay: due, graceDay: grace, tiers: rows };
+  }
+
+  /* 그 규칙이 기본값과 같은가 (화면에서 '기본 규칙' 안내에 쓴다) */
+  function isDefaultRule(rule) {
+    var r = normRule(rule);
+    var d = normRule(null);
+    if (r.dueDay !== d.dueDay || r.graceDay !== d.graceDay) return false;
+    if (r.tiers.length !== d.tiers.length) return false;
+    for (var i = 0; i < r.tiers.length; i++) {
+      if (r.tiers[i].fromDay !== d.tiers[i].fromDay || r.tiers[i].units !== d.tiers[i].units) return false;
+    }
+    return true;
+  }
+
+  /* 규칙을 사람이 읽는 문장으로 (설정 화면 · 공지 · 엑셀) */
+  function ruleText(rule) {
+    var r = normRule(rule);
+    var grace = r.graceDay > r.dueDay
+      ? ' (' + (r.dueDay + 1) + '~' + r.graceDay + '일은 유예)' : '';
+    var days = r.tiers.map(function (t) { return t.fromDay + '일'; }).join('·');
+    return {
+      due: '매월 ' + r.dueDay + '일까지' + grace,
+      dueDay: r.dueDay,
+      graceDay: r.graceDay,
+      tierDays: days,
+      tierLine: days ? (days + '부터 1단위씩 늘어남') : '연체 벌금 없음',
+      summary: '매월 ' + r.dueDay + '일까지' + grace +
+        (days ? ' · ' + days + '부터 구간마다 벌금' : ' · 연체 벌금 없음')
+    };
+  }
+
+  function penaltyUnits(payDay, elapsed, rule) {
+    var r = normRule(rule);
+    var d = (payDay === null || payDay === undefined || payDay === '') ? null : Number(payDay);
+    var e = Number(elapsed);
+    if (!isFinite(e)) e = 0;
+    /* 입금일이 없으면 오늘이 이 달 몇 일인지로 본다 (경과일 + 1) */
+    var day = (d === null || !isFinite(d) || d <= 0) ? (Math.round(e) + 1) : Math.round(d);
+    if (!(day > 0)) return 0;
+    if (day <= r.dueDay) return 0;
+    if (day <= r.graceDay) return 0;
+    var units = 0;
+    for (var i = 0; i < r.tiers.length; i++) {
+      if (day >= r.tiers[i].fromDay) units = r.tiers[i].units;
+    }
+    return units;
+  }
+
+  /* 그 날이 무슨 상태인가 (ontime / grace / late) */
+  function penaltyStage(payDay, elapsed, rule) {
+    var r = normRule(rule);
+    var d = (payDay === null || payDay === undefined || payDay === '') ? null : Number(payDay);
+    var e = Number(elapsed);
+    if (!isFinite(e)) e = 0;
+    var day = (d === null || !isFinite(d) || d <= 0) ? (Math.round(e) + 1) : Math.round(d);
+    if (day <= r.dueDay) return 'ontime';
+    if (day <= r.graceDay) return 'grace';
+    return 'late';
+  }
+
+  /* 이 달 아직 유예 기간 안인가 (미납중 / 미납 구분) */
+  function inGraceWindow(elapsed, rule) {
+    var r = normRule(rule);
+    var e = Number(elapsed);
+    if (!isFinite(e)) e = 0;
+    return (Math.round(e) + 1) <= r.graceDay;
   }
 
   /* ---------- 한 달치 정산 ---------- */
@@ -107,6 +209,7 @@
     var payments = input.payments || {};
     var expenses = input.expenses || [];
     var txns = input.txns || [];
+    var rule = normRule(input.rule);
 
     /* 지출을 월별로 모은다 (그 해 · 집계 시작 월 이후만) */
     var expByMonth = {};
@@ -174,7 +277,7 @@
         var grp = txnIn[payKey(year, m, i)] || null;
         var derived = !!(grp && grp.count);
         var day = derived ? grp.maxDay : payDay;
-        var units = excluded ? 0 : penaltyUnits(day, elapsed);
+        var units = excluded ? 0 : penaltyUnits(day, elapsed, rule);
         var penalty = units * unit;
         var total = excluded ? 0 : fee + penalty;
         var autoPaid = (day === null) ? 0 : total;
@@ -191,11 +294,9 @@
         var status;
         if (excluded) status = 'excluded';
         else if (elapsed < 0) status = 'planned';
-        else if (day === null) status = (elapsed <= 6 ? 'unpaid_soon' : 'unpaid');
+        else if (day === null) status = (inGraceWindow(elapsed, rule) ? 'unpaid_soon' : 'unpaid');
         else if (actual < total) status = 'partial';
-        else if (day <= 5) status = 'ontime';
-        else if (day <= 7) status = 'grace';
-        else status = 'late';
+        else status = penaltyStage(day, elapsed, rule);
 
         if (status === 'ontime' || status === 'grace' || status === 'late' || status === 'partial') {
           if (unpaid > 0) { unpaidCount++; unpaidSum += unpaid; }
@@ -283,6 +384,8 @@
       startMonth: startMonth,
       fee: fee,
       unit: unit,
+      rule: rule,
+      title: String(input.title || ''),
       baseCarry: baseCarry,
       refDate: ref.y + '-' + pad2(ref.m) + '-' + pad2(ref.d),
       ref: ref,
@@ -424,7 +527,7 @@
       else unpaid.push(r);
     });
 
-    out.push('· 회비 ' + fmt(view.fee) + '원 · 매월 5일까지 (6~7일은 유예)');
+    out.push('· 회비 ' + fmt(view.fee) + '원 · ' + ruleText(view.rule).due);
     out.push('· 대상 ' + mon.rows.length + '명 · 납부 ' + paid.length + '명 / 미납 ' + unpaid.length + '명' +
       (partial.length ? ' · 일부납 ' + partial.length + '명' : ''));
     out.push('· 수입 ' + fmt(mon.feeIn + mon.penIn) + '원 (회비 ' + fmt(mon.feeIn) + ' + 벌금 ' + fmt(mon.penIn) + ')');
@@ -456,9 +559,54 @@
     }
 
     out.push('※ ' + fmtDateKorean(view.refDate) + ' 기준');
-    if (unpaid.length) out.push('미납 벌금은 8일·15일·22일·29일이 되면 1만원씩 늘어납니다.');
+    var rt = ruleText(view.rule);
+    if (unpaid.length && rt.tierDays) out.push('미납 벌금은 ' + rt.tierDays + '이 되면 ' + fmt(view.unit) + '원씩 늘어납니다.');
     if (unpaid.length) out.push('납부하시면 입금일을 알려 주세요!');
     return out.join('\n').replace(/\n+$/, '');
+  }
+
+  /* ============================================================
+     문자(SMS) 문구 — 관리자가 [📱 문자 발송]에서 미리보기로 고친다.
+       kind 'unpaid' : 미납자 전체에게 보내는 같은 문구
+       kind 'person' : 한 사람에게 보내는 문구 (shortage 포함)
+       kind 'notice' : 공지 (공지 제목·본문)
+       kind 'digest' : 이 달 회비 안내 (단톡방 공지와 같은 글)
+     ============================================================ */
+  function smsText(opts) {
+    opts = opts || {};
+    var title = String(opts.title || '모임 회비');
+    var v = opts.view || null;
+    var month = Math.round(num(opts.month, v ? v.focusMonth : 0));
+    var kind = opts.kind || 'unpaid';
+    var head = '[' + title + ']' + (v && month >= 1 ? ' ' + v.year + '년 ' + month + '월 회비' : '');
+
+    if (kind === 'notice') {
+      var nt = String(opts.noticeTitle || '').trim();
+      var nb = String(opts.noticeBody || '').trim();
+      return (nt ? nt + '\n' : '') + nb;
+    }
+    if (kind === 'digest') return v ? buildNotice(v, month) : head;
+    if (kind === 'person') {
+      var who = String(opts.name || '').trim();
+      return head + '\n' + (who ? who + '님 ' : '') + fmt(opts.shortage) + '원이 아직 부족해요.' +
+        '\n납부하시면 입금일을 알려 주세요. 감사합니다!';
+    }
+    return head + '\n아직 회비가 들어오지 않았어요.' +
+      '\n납부하시면 입금일을 알려 주세요. 감사합니다!';
+  }
+
+  /* 이 달 미납/일부납 회원 중 전화번호가 있는 사람 (문자 발송 대상) */
+  function smsTargets(view, month, phones) {
+    var mon = view && view.months ? view.months[Math.round(num(month, view.focusMonth)) - 1] : null;
+    var out = [];
+    if (!mon || mon.state !== 'active') return out;
+    mon.rows.forEach(function (r) {
+      if (!(r.unpaid > 0)) return;
+      var ph = phones ? phones[r.index] : '';
+      if (!ph) return;
+      out.push({ index: r.index, name: r.name, phone: ph, shortage: r.unpaid });
+    });
+    return out;
   }
 
   function fmtDateKorean(iso) {
@@ -1372,7 +1520,7 @@
     opts = opts || {};
     var fee = num(opts.fee, 20000);
     var unit = num(opts.unit, 10000);
-    return fee + penaltyUnits(day, 0) * unit;
+    return fee + penaltyUnits(day, 0, opts.rule) * unit;
   }
 
   /* 반영 후보 한 건의 기준값(회비+벌금, 차액, 중복 여부) 다시 계산 */
@@ -1884,7 +2032,15 @@
     todayISO: todayISO,
     dayNum: dayNum,
     daysInMonth: daysInMonth,
+    DEFAULT_RULE: DEFAULT_RULE,
+    normRule: normRule,
+    isDefaultRule: isDefaultRule,
+    ruleText: ruleText,
     penaltyUnits: penaltyUnits,
+    penaltyStage: penaltyStage,
+    inGraceWindow: inGraceWindow,
+    smsText: smsText,
+    smsTargets: smsTargets,
     payKey: payKey,
     buildYear: buildYear,
     buildYearForView: buildYearForView,

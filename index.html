@@ -15,7 +15,7 @@
 <link rel="manifest" href="manifest.json">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
-<link rel="stylesheet" href="styles.css?v=7">
+<link rel="stylesheet" href="styles.css?v=8">
 </head>
 <body>
 <div class="app">
@@ -54,6 +54,12 @@
     <p class="bhead">개인별 입출금 표가 아직 없어요</p>
     <p id="migBody" style="margin:0">Supabase → SQL Editor 에서 <code>supabase-migrate-v2.sql</code> 을 한 번 실행하면
       한 사람이 한 달에 여러 번 입금한 내역과 관련 회원 지출이 켜집니다. 그전에도 장부는 지금처럼 동작합니다.</p>
+  </div>
+
+  <div class="banner notice" id="noticeBanner" hidden>
+    <span class="nb-ico" aria-hidden="true">📢</span>
+    <span class="nb-body"><b id="noticeBannerTitle"></b><span class="nb-text" id="noticeBannerText"></span></span>
+    <button class="linkbtn" type="button" data-act="noticeOpen" id="noticeMore">공지 보기</button>
   </div>
 
   <nav class="tabs" aria-label="화면 선택">
@@ -182,6 +188,32 @@
 
       <div class="stats" id="stats"></div>
 
+      <!-- ===== 공지 (누구나 읽기 · 관리자만 쓰기) ===== -->
+      <div class="sec" id="noticeSec">
+        <div class="sec-h"><h2>공지</h2><span class="r" id="noticeRight"></span></div>
+        <div class="card pad" id="noticeBox"></div>
+        <details class="card box" id="noticeComposer" hidden>
+          <summary>+ 공지 쓰기 (관리자)</summary>
+          <div class="set-grid1">
+            <label class="f"><span>제목</span><input type="text" id="inNoticeTitle" maxlength="40" autocomplete="off" placeholder="예: 12월 모임 안내"></label>
+            <label class="f"><span>내용</span><textarea id="inNoticeBody" rows="4" maxlength="1000" placeholder="공지 내용을 적어 주세요"></textarea></label>
+            <div class="f">
+              <span>문자 발송 대상 <em class="mini-inline">(아무도 고르지 않으면 전체)</em></span>
+              <div class="row" style="margin-bottom:6px">
+                <button class="btn sm" type="button" id="btnNoticeAll" data-act="noticetargetall">전체 선택 / 해제</button>
+                <span class="tgt-note" id="noticeTargetNote"></span>
+              </div>
+              <div class="targets" id="noticeTargets"></div>
+            </div>
+            <div class="row" style="margin-top:9px">
+              <button class="btn primary sm" type="button" id="btnNoticeSave" data-act="noticesave">공지 올리기</button>
+              <button class="btn sm ghost" type="button" data-act="noticeclear">입력 지우기</button>
+              <span class="tgt-note" id="noticeFormNote"></span>
+            </div>
+          </div>
+        </details>
+      </div>
+
       <div class="sec" id="firstHint" hidden>
         <div class="note">처음이시면 <b>설정</b>에서 명단 이름을 먼저 바꾸고, <b>월별 회비</b>에서 입금일을 넣어 보세요. 이월 잔액과 벌금이 자동으로 계산됩니다.</div>
       </div>
@@ -209,6 +241,7 @@
         <details class="card box" id="setBox">
           <summary>기본 설정 · 명단</summary>
           <div class="set-grid">
+            <label class="f wide"><span>모임 이름</span><input type="text" id="inTitle" data-set="title" maxlength="30" autocomplete="off" placeholder="쎄리자 회비 장부"></label>
             <label class="f"><span>기준 연도</span><input type="number" id="inYear" data-set="year" inputmode="numeric" min="1900" max="2100"></label>
             <label class="f"><span>집계 시작 월</span><select id="inStart" data-set="start"></select></label>
             <label class="f"><span>기초 이월 금액</span><input type="text" id="inCarry" data-set="carry" inputmode="numeric" autocomplete="off"></label>
@@ -220,7 +253,27 @@
             </div>
           </div>
           <p class="set-note">시작 월보다 앞선 달은 집계에서 빠집니다. 기준일을 비워 두면 오늘 날짜로 벌금이 자동으로 쌓이고, 날짜를 넣으면 그날 기준으로 미리 볼 수 있어요. 다음 해 잔액은 위쪽 연도 바에서 해를 넘기면 작년 12월 잔액이 자동으로 이월됩니다.</p>
+
+          <div class="rule-box">
+            <div class="rule-h">납부 기한 · 유예 · 구간별 벌금</div>
+            <div class="set-grid rule-grid">
+              <label class="f"><span>납부 기한 (일)</span><input type="number" id="inDue" data-set="due" min="1" max="31" inputmode="numeric" placeholder="5"></label>
+              <label class="f"><span>유예 마감 (일)</span><input type="number" id="inGrace" data-set="grace" min="0" max="31" inputmode="numeric" placeholder="7"></label>
+            </div>
+            <p class="set-note rule-note" id="ruleHint"></p>
+            <div class="f tier-box">
+              <span>연체 구간 (며칠부터 · 몇 단위)</span>
+              <div class="tier-rows" id="tierRows"></div>
+              <div class="row" style="margin-top:7px">
+                <button class="btn sm" type="button" id="btnTierAdd" data-act="tieradd">+ 구간 추가</button>
+                <span class="tgt-note" id="tierNote"></span>
+              </div>
+            </div>
+            <p class="set-note">기한일까지 내면 0원, 유예 마감일까지 내도 0원이에요. 유예 마감일을 기한일과 같거나 앞으로 두면 유예 없이 기한 다음 날부터 연체로 봅니다.</p>
+          </div>
+
           <div class="names" id="memberNames"></div>
+          <p class="set-note" id="phoneNote" hidden></p>
           <div class="row nadd" id="memAddRow" hidden>
             <button class="btn sm" type="button" id="btnMemAdd" data-act="memadd">+ 인원 추가</button>
             <span class="nadd-note">인원은 몇 명이든 늘리고 줄일 수 있어요 (최소 1명).</span>
@@ -249,6 +302,60 @@
             <div class="row">
               <button class="btn sm danger" type="button" data-act="wipeok">정말 지우기</button>
               <button class="btn sm" type="button" data-act="wipecancel">취소</button>
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <!-- ===== 📱 문자 발송 (관리자) ===== -->
+      <div class="sec">
+        <details class="card box" id="smsSendBox" hidden>
+          <summary>📱 문자 발송 (관리자)</summary>
+          <div class="sms-body">
+            <p class="sms-lead">미납자에게 안내를 보내거나 공지를 문자로 돌릴 수 있어요.
+              <b>지금 보내기</b>는 폰의 문자앱을 그대로 열고(무료 · 직접 보내기), <b>아이폰 단축어 자동화</b>를 쓰면 매월 정해진 날 미납자에게 자동으로 나가요.</p>
+
+            <div class="chips" id="smsKindChips">
+              <button type="button" class="on" data-act="smskind" data-k="unpaid">미납자에게</button>
+              <button type="button" data-act="smskind" data-k="notice">공지 보내기</button>
+              <button type="button" data-act="smskind" data-k="all">전체 회비 안내</button>
+            </div>
+            <div class="targets" id="smsWhoBox"></div>
+            <div class="row" style="margin:8px 0 0">
+              <span class="tgt-note" id="smsWhoNote"></span>
+              <button class="btn sm ghost" type="button" data-act="smsrefresh">대상·내용 다시 만들기</button>
+            </div>
+            <label class="f" style="margin-top:8px"><span>보낼 내용 (고쳐도 돼요)</span>
+              <textarea id="smsPreview" rows="5" maxlength="900"></textarea></label>
+            <div class="row" style="margin-top:9px">
+              <button class="btn primary sm" type="button" id="btnSmsOpen" data-act="smsopen">문자앱 열기</button>
+              <span class="tgt-note" id="smsOpenNote"></span>
+            </div>
+            <p class="hint" id="smsOpenHint">버튼을 누르면 아이폰 문자앱이 열리고 받는 사람·내용이 채워져요. 보내기만 직접 누르면 됩니다.
+              안드로이드 폰이나 PC 에서는 문자앱이 열리지 않을 수 있으니, 아래 <b>단축어·복사</b> 값을 쓰거나 전화번호를 복사해 보내 주세요.</p>
+
+            <div class="sms-auto">
+              <div class="rule-h">아이폰 단축어 자동화 (무료)</div>
+              <p class="sms-lead">단축어 앱에서 아래 주소로 요청을 보내면 장부가 직접 미납자·전화번호·문구를 만들어 줘요 (이 화면엔 토큰이 보이니 다른 사람과 공유하지 마세요).</p>
+              <div class="sms-rows" id="smsAutoRows" hidden>
+                <div class="sms-row"><span class="sms-k">미납자 Endpoint</span><code class="sms-v" id="autoUnpaidUrl">—</code><button class="btn sm" type="button" data-act="autocopy" data-copy="unpaid">복사</button></div>
+                <div class="sms-row"><span class="sms-k">공지 Endpoint</span><code class="sms-v" id="autoNoticeUrl">—</code><button class="btn sm" type="button" data-act="autocopy" data-copy="notice">복사</button></div>
+                <div class="sms-row"><span class="sms-k">발송표시 Endpoint</span><code class="sms-v" id="autoMarkUrl">—</code><button class="btn sm" type="button" data-act="autocopy" data-copy="mark">복사</button></div>
+                <div class="sms-row"><span class="sms-k">apikey</span><code class="sms-v" id="autoKey">—</code><button class="btn sm" type="button" data-act="autocopy" data-copy="key">복사</button></div>
+                <div class="sms-row"><span class="sms-k">token</span><code class="sms-v" id="autoToken">—</code><button class="btn sm" type="button" data-act="autocopy" data-copy="token">복사</button></div>
+                <div class="sms-row"><span class="sms-k">미납자 본문</span><code class="sms-v" id="autoUnpaidBody">—</code><button class="btn sm" type="button" data-act="autocopy" data-copy="unpaidbody">복사</button></div>
+                <div class="sms-row"><span class="sms-k">공지 본문</span><code class="sms-v" id="autoNoticeBody">—</code><button class="btn sm" type="button" data-act="autocopy" data-copy="noticebody">복사</button></div>
+              </div>
+              <div class="sms-state" id="autoState">관리자 로그인 후 볼 수 있어요.</div>
+
+              <ol class="sms-steps">
+                <li><b>매월 자동 (미납자)</b>: 단축어 앱 → <b>자동화</b> → <b>+</b> → <b>시간</b> → 매월 8일 오전 10시 → <b>즉시 실행</b></li>
+                <li>동작 <b>URL의 콘텐츠 가져오기</b> → 주소에 <b>미납자 Endpoint</b>, 방법 <b>POST</b>, 요청 본문 <b>JSON</b> 에 <b>미납자 본문</b> 복사, 헤더에 <b>apikey</b>·<b>Content-Type: application/json</b></li>
+                <li><b>사전 값 가져오기</b>로 <b>targets</b> 를 꺼내 <b>목록 반복</b> → 안에서 <b>문자 보내기</b> (받는 사람 = 반복 항목 <b>phone</b>, 내용 = 반복 항목 <b>message</b>)</li>
+                <li><b>공지 자동</b>: 같은 방식으로 <b>공지 Endpoint</b> 를 부르면 아직 안 보낸 최신 공지와 받는 사람이 와요. 반복해서 문자를 보낸 뒤 <b>발송표시 Endpoint</b> 에 <b>p_token</b>·<b>p_notice_id</b> 를 보내면 다시 보내지 않아요.</li>
+              </ol>
+              <p class="hint">보내는 사람은 아이폰 문자앱이에요 (요금은 통신사 문자 요금 그대로). 장부는 문구와 받는 사람만 만들어 주고, 실제 발송은 단축어가 합니다.
+                공지의 받는 사람은 공지를 쓸 때 고른 인원이에요 — 고르지 않으면 전체에게 나갑니다.</p>
             </div>
           </div>
         </details>
@@ -401,9 +508,9 @@
 <script src="vendor/supabase-js-2.120.0.js"></script>
 <script src="vendor/exceljs.min.js"></script>
 <script src="config.js"></script>
-<script src="core.js?v=7"></script>
-<script src="store.js?v=7"></script>
-<script src="xlsx.js?v=7"></script>
-<script src="app.js?v=7"></script>
+<script src="core.js?v=8"></script>
+<script src="store.js?v=8"></script>
+<script src="xlsx.js?v=8"></script>
+<script src="app.js?v=8"></script>
 </body>
 </html>

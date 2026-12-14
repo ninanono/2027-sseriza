@@ -10,6 +10,7 @@
   var START_DEFAULT = 12;
   var MIN_MEMBERS = 1;
   var MAX_MEMBERS = 60;
+  var TITLE_DEFAULT = '쎄리자 회비 장부';
 
   var S = {
     year: YEAR_DEFAULT,
@@ -19,12 +20,29 @@
     carry: 0,
     fee: 20000,
     unit: 10000,
+    title: '',               /* 모임 이름 (비우면 TITLE_DEFAULT) */
+    dueDay: 5,
+    graceDay: 7,
+    tiers: [],               /* [{fromDay, units}] */
     refDate: '',             /* '' 이면 오늘 날짜를 기준일로 쓴다 */
     refAuto: true,
     members: [],
     payments: {},
     expenses: [],
     txns: [],
+    notices: [],             /* 공지 (최신 먼저) */
+    contacts: {},            /* { 회원번호: 전화번호 } — 관리자만 */
+    noticesOk: false,        /* moim_notices · v5 설정이 있는가 */
+    contactsOk: false,       /* moim_member_contacts (RPC) 가 있는가 */
+    cols: { title: false, rule: false },   /* moim_settings 에 v5 칸이 있는가 */
+    noticeSel: null,         /* null = 전체, 배열 = 고른 회원 번호 */
+    noticeDel: null,
+    noticeBusy: false,
+    smsKind: 'unpaid',       /* unpaid | notice | all */
+    smsSel: null,            /* null = 기본(모드별), 배열 = 직접 고른 회원 */
+    smsText: '',
+    smsEdited: false,
+    smsNoticeId: '',
     txnsOk: true,             /* moim_transactions 표를 쓸 수 있는가 */
     tab: 'summary',
     month: START_DEFAULT,
@@ -79,6 +97,35 @@
   }
 
   function isAdmin() { return !!(DB && DB.mode === 'remote' && S.admin); }
+
+  /* ---------- 모임 이름 · 벌금 규칙 ---------- */
+
+  function titleNow() {
+    var t = String(S.title || '').replace(/\s+/g, ' ').trim();
+    return t || TITLE_DEFAULT;
+  }
+
+  function ruleNow() {
+    return C.normRule({ dueDay: S.dueDay, graceDay: S.graceDay, tiers: S.tiers });
+  }
+
+  /* 헤더 · 탭 이름 · 홈화면 이름을 모임 이름으로 */
+  function applyTitleDom() {
+    var t = titleNow();
+    document.title = t;
+    var h1 = document.querySelector('.hd h1');
+    if (h1) h1.textContent = t;
+    var meta = document.querySelector('meta[name="apple-mobile-web-app-title"]');
+    if (meta) meta.setAttribute('content', t);
+  }
+
+  function newUuid() {
+    try {
+      if (window.crypto && typeof window.crypto.randomUUID === 'function') return window.crypto.randomUUID();
+    } catch (e) { /* 아래로 */ }
+    function h() { return Math.floor((1 + Math.random()) * 0x10000).toString(16).slice(1); }
+    return h() + h() + '-4' + h().slice(1) + '-a' + h().slice(1) + '-' + h() + h() + h();
+  }
 
   function toast(msg) {
     var t = $('toast');
@@ -159,7 +206,7 @@
     if (!V) {
       V = C.buildYearForView({
         year: S.year, startMonth: S.startMonth, baseCarry: S.carry,
-        fee: S.fee, unit: S.unit, refDate: refIso(),
+        fee: S.fee, unit: S.unit, refDate: refIso(), rule: ruleNow(), title: titleNow(),
         members: S.members.length ? S.members : C.defaultMembers(),
         payments: S.payments, expenses: S.expenses, txns: S.txns
       }, viewYearNow());
@@ -177,6 +224,11 @@
     S.carry = d.settings.baseCarry;
     S.fee = d.settings.fee;
     S.unit = d.settings.unit;
+    S.title = String(d.settings.title || '');
+    var nr = C.normRule(d.settings.rule);
+    S.dueDay = nr.dueDay;
+    S.graceDay = nr.graceDay;
+    S.tiers = nr.tiers;
     S.refAuto =!d.settings.refDate;
     S.refDate = d.settings.refDate || '';
     S.members = (d.members || []).slice();
@@ -184,7 +236,17 @@
     S.payments = d.payments || {};
     S.expenses = (d.expenses || []).slice();
     S.txns = (d.txns || []).slice();
-    if (DB && DB.txnsSupported) S.txnsOk = !!DB.txnsSupported();
+    S.notices = (d.notices || []).slice();
+    S.contacts = d.contacts || {};
+    if (DB) {
+      if (DB.txnsSupported) S.txnsOk = !!DB.txnsSupported();
+      S.noticesOk = !!(DB.noticesSupported && DB.noticesSupported());
+      S.contactsOk = !!(DB.contactsSupported && DB.contactsSupported());
+      S.cols = {
+        title: !!(DB.titleSupported && DB.titleSupported()),
+        rule: !!(DB.ruleSupported && DB.ruleSupported())
+      };
+    }
     S.loaded = true;
     /* 보고 있던 연도는 실시간 동기화·새로고침으로 데이터가 다시 와도 그대로 둔다 */
     if (!S.viewYear) S.viewYear = S.year;
@@ -194,11 +256,16 @@
 
   function emptyState() {
     return {
-      settings: { year: YEAR_DEFAULT, startMonth: START_DEFAULT, baseCarry: 0, fee: 20000, unit: 10000, refDate: '' },
+      settings: {
+        year: YEAR_DEFAULT, startMonth: START_DEFAULT, baseCarry: 0, fee: 20000, unit: 10000,
+        refDate: '', title: '', rule: null
+      },
       members: C.defaultMembers(),
       payments: {},
       expenses: [],
-      txns: []
+      txns: [],
+      notices: [],
+      contacts: {}
     };
   }
 
@@ -224,11 +291,13 @@
     opts = opts || {};
     V = null;
     var v = view();
+    applyTitleDom();
     fillMemberSelects();
     $('hdSub').textContent = v.year + '년 · ' + v.startMonth + '월부터 · ' + memCount() + '명 · 기준 ' + refLabel(v);
     renderYearbar(v);
     renderNames(!!opts.names);
     if (opts.settings) renderSettings(v);
+    renderNotice(v);
     renderSummary(v);
     renderMonthly(v);
     renderExpenses(v);
@@ -620,12 +689,126 @@
 
   function renderSettings(v) {
     /* 기본 설정 · 명단은 보는 연도와 상관없이 장부 전체 시작 기준(S.year)을 보여 준다 */
+    $('inTitle').value = S.title || '';
+    $('inTitle').placeholder = TITLE_DEFAULT;
     $('inYear').value = S.year;
     $('inStart').value = S.startMonth;
     $('inCarry').value = C.fmt(S.carry);
     $('inFee').value = C.fmt(S.fee);
     $('inUnit').value = C.fmt(S.unit);
     $('inRef').value = S.refAuto ? '' : refIso();
+    $('inDue').value = S.dueDay;
+    $('inGrace').value = S.graceDay;
+    renderTiers();
+  }
+
+  /* ---------- 벌금 규칙 (기한 · 유예 · 구간) ---------- */
+
+  function renderTiers() {
+    var box = $('tierRows');
+    if (!box) return;
+    var admin = isAdmin();
+    if (!S.tiers.length) {
+      box.innerHTML = '<div class="tnone">연체 구간이 없어요 — 기한이 지나도 벌금이 붙지 않습니다.</div>';
+    } else {
+      box.innerHTML = S.tiers.map(function (t, i) {
+        return '<div class="tier-row">' +
+          '<span class="tier-k">' + (i + 1) + '</span>' +
+          '<input type="number" min="1" max="31" inputmode="numeric" id="tierFrom' + i + '" data-tier-from="' + i + '"' +
+          ' value="' + t.fromDay + '" aria-label="연체 구간 ' + (i + 1) + ' 시작일"' + (admin ? '' : ' disabled') + '>' +
+          '<span class="tier-u">일부터</span>' +
+          '<input type="number" min="0" max="99" inputmode="numeric" id="tierUnits' + i + '" data-tier-units="' + i + '"' +
+          ' value="' + t.units + '" aria-label="연체 구간 ' + (i + 1) + ' 벌금 단위"' + (admin ? '' : ' disabled') + '>' +
+          '<span class="tier-u">단위</span>' +
+          '<button type="button" class="ibtn tier-del" data-act="tierdel" data-i="' + i + '" aria-label="연체 구간 ' + (i + 1) + ' 삭제"' +
+          (admin ? '' : ' disabled') + '>×</button>' +
+          '</div>';
+      }).join('');
+    }
+
+    var r = ruleNow();
+    var rt = C.ruleText(r);
+    if ($('ruleHint')) {
+      var bits = ['기한 ' + r.dueDay + '일까지'];
+      if (r.graceDay > r.dueDay) bits.push('유예 ' + (r.dueDay + 1) + '~' + r.graceDay + '일');
+      else bits.push('유예 없음 (' + (r.dueDay + 1) + '일부터 연체)');
+      if (r.tiers.length) bits.push('연체 ' + rt.tierDays + '부터 ' + C.fmt(S.unit) + '원 단위로');
+      else bits.push('연체 벌금 없음');
+      $('ruleHint').textContent = bits.join(' · ');
+    }
+    var early = 0;
+    r.tiers.forEach(function (t) { if (t.fromDay <= r.graceDay) early++; });
+    if ($('tierNote')) {
+      $('tierNote').textContent = early
+        ? '⚠ 유예 마감(' + r.graceDay + '일)보다 앞에서 시작하는 구간 ' + early + '개는 적용되지 않아요'
+        : (r.tiers.length ? r.tiers.length + '개 구간 · 1단위 = ' + C.fmt(S.unit) + '원' : '');
+    }
+    if ($('btnTierAdd')) $('btnTierAdd').disabled = !admin || S.tiers.length >= 12;
+  }
+
+  function saveRule(msg) {
+    clearTimeout(tierTimer);
+    tierTimer = null;
+    if (!S.cols.rule) {
+      toast('벌금 규칙 저장은 v5 설정 후에 쓸 수 있어요');
+      render({ settings: true });
+      return;
+    }
+    S.tiers = ruleNow().tiers;
+    V = null;
+    render({ settings: true });
+    persist(DB.saveSettings({ dueDay: S.dueDay, graceDay: S.graceDay, tiers: S.tiers }), msg);
+  }
+
+  function tierAdd() {
+    if (!isAdmin()) { toast('관리자만 벌금 규칙을 바꿀 수 있어요'); return; }
+    if (!S.cols.rule) { toast('벌금 규칙 저장은 v5 설정 후에 쓸 수 있어요'); return; }
+    if (S.tiers.length >= 12) { toast('구간은 12개까지예요'); return; }
+    var last = S.tiers.length ? S.tiers[S.tiers.length - 1] : null;
+    var from = last ? Math.min(31, last.fromDay + 7) : Math.min(31, Math.max(S.graceDay + 1, 6));
+    var units = last ? Math.min(99, last.units + 1) : 1;
+    S.tiers = C.normRule({ dueDay: S.dueDay, graceDay: S.graceDay, tiers: S.tiers.concat([{ fromDay: from, units: units }]) }).tiers;
+    saveRule('구간을 추가했어요');
+  }
+
+  function tierDel(i) {
+    if (!isAdmin()) { toast('관리자만 벌금 규칙을 바꿀 수 있어요'); return; }
+    if (!S.cols.rule) { toast('벌금 규칙 저장은 v5 설정 후에 쓸 수 있어요'); return; }
+    if (!(i >= 0 && i < S.tiers.length)) return;
+    S.tiers = C.normRule({ dueDay: S.dueDay, graceDay: S.graceDay, tiers: S.tiers.filter(function (t, n) { return n !== i; }) }).tiers;
+    saveRule('구간을 지웠어요');
+  }
+
+  /* 구간 값은 입력하는 동안(input) 바꾼다 — 포커스가 빠지는 순간 목록이 재정렬되면
+     그 아래 버튼(×)이 다른 구간을 지울 수 있어서, 입력 중에는 순서를 건드리지 않고
+     잠시 뒤(0.6초) 한 번만 정리해 저장한다. */
+  var tierTimer = null;
+
+  function tierInput(i, field, el) {
+    if (!isAdmin() || !S.cols.rule) return;
+    var t = S.tiers[i];
+    if (!t) return;
+    var n = parseInt(el.value, 10);
+    if (!isFinite(n)) return;                       /* 지우는 중 */
+    if (field === 'from') {
+      if (n < 1 || n > 31) return;
+      t.fromDay = n;
+    } else {
+      if (n < 0 || n > 99) return;
+      t.units = n;
+    }
+    clearTimeout(tierTimer);
+    tierTimer = setTimeout(commitRule, 600);
+  }
+
+  function commitRule() {
+    clearTimeout(tierTimer);
+    tierTimer = null;
+    if (!isAdmin() || !S.cols.rule) return;
+    S.tiers = ruleNow().tiers;
+    V = null;
+    render({ settings: true });
+    persist(DB.saveSettings({ dueDay: S.dueDay, graceDay: S.graceDay, tiers: S.tiers }), '벌금 규칙을 고쳤어요');
   }
 
   /* ---------------- 명단 (추가 · 삭제) ---------------- */
@@ -653,13 +836,19 @@
     if (!box) return;
     var n = memCount();
     var admin = isAdmin();
-    var sig = n + '|' + (admin ? 'a' : 'r') + '|' + (S.nameDel === null ? '' : S.nameDel);
+    var showPhone = admin && S.contactsOk;
+    var sig = n + '|' + (admin ? 'a' : 'r') + '|' + (showPhone ? 'p' : '') + '|' +
+      (S.nameDel === null ? '' : S.nameDel) + '|' +
+      (showPhone ? Object.keys(S.contacts).sort().map(function (k) { return k + ':' + S.contacts[k]; }).join(',') : '');
     if (!force && box.getAttribute('data-sig') === sig) {
-      /* 입력 중인 칸은 건드리지 않고 나머지 이름만 최신으로 */
+      /* 입력 중인 칸은 건드리지 않고 나머지 이름·번호만 최신으로 */
       for (var u = 0; u < n; u++) {
         var el0 = $('mName' + u);
         if (el0 && el0 !== document.activeElement) el0.value = S.members[u] || '';
+        var el1 = $('mPhone' + u);
+        if (el1 && el1 !== document.activeElement) el1.value = S.contacts[u] || '';
       }
+      renderPhoneNote();
       return;
     }
     box.setAttribute('data-sig', sig);
@@ -675,9 +864,16 @@
         '<button type="button" class="ibtn ndel" data-act="memdel" data-i="' + i + '"' +
         ((!admin || n <= MIN_MEMBERS) ? ' disabled' : '') +
         ' title="' + esc(nm) + ' 삭제" aria-label="' + esc(nm) + ' 삭제">×</button>' +
-        '</div></div>';
+        '</div>' +
+        (showPhone
+          ? '<input type="tel" class="mphone" id="mPhone' + i + '" data-phone="' + i + '" inputmode="tel"' +
+            ' maxlength="18" autocomplete="off" placeholder="010-0000-0000"' +
+            ' aria-label="' + esc(nm) + ' 문자 받을 번호" value="' + esc(S.contacts[i] || '') + '">'
+          : '') +
+        '</div>';
     }
     box.innerHTML = html;
+    renderPhoneNote();
 
     var add = $('memAddRow');
     if (add) {
@@ -703,6 +899,42 @@
           '<button type="button" class="btn sm" data-act="memdelcancel">취소</button></div>';
       }
     }
+  }
+
+  /* ---------- 전화번호 (관리자만 · 공개 화면에는 없음) ---------- */
+
+  function renderPhoneNote() {
+    var el = $('phoneNote');
+    if (!el) return;
+    if (!isAdmin()) { el.hidden = true; return; }
+    el.hidden = false;
+    if (!S.contactsOk) {
+      el.textContent = '📱 전화번호 저장은 Supabase에 v5 설정(supabase-migrate-v5-settings-sms.sql)을 한 번 실행하면 켜져요.';
+      return;
+    }
+    var withPhone = 0;
+    for (var i = 0; i < memCount(); i++) if (S.contacts[i]) withPhone++;
+    el.textContent = '📱 문자를 받을 번호를 적어 두면 [📱 문자 발송]에서 미납자에게 바로 보낼 수 있어요. ' +
+      '번호는 관리자에게만 보이고 공개 화면·엑셀에는 나오지 않아요. (' + withPhone + '/' + memCount() + '명 입력됨)';
+  }
+
+  function savePhone(i, raw) {
+    if (!isAdmin()) { toast('관리자만 전화번호를 바꿀 수 있어요'); renderNames(true); return; }
+    if (!S.contactsOk) { toast('전화번호 저장은 v5 설정 후에 쓸 수 있어요'); renderNames(true); return; }
+    var digits = String(raw === null || raw === undefined ? '' : raw).replace(/[^0-9]/g, '');
+    if (digits && (digits.length < 9 || digits.length > 15)) {
+      toast('전화번호를 확인해 주세요 (숫자 9~15자리)');
+      renderNames(true);
+      return;
+    }
+    if (digits) S.contacts[i] = digits; else delete S.contacts[i];
+    quietUntil = Date.now() + 1500;
+    render();
+    persist(DB.setMemberPhone(i, digits).then(function (r) {
+      if (r && r.phone) S.contacts[i] = r.phone; else delete S.contacts[i];
+      S.contactsOk = true;
+      render();
+    }), digits ? '전화번호를 저장했어요' : '전화번호를 지웠어요');
   }
 
   function askRemoveMember(idx) {
@@ -1169,7 +1401,7 @@
     $('expFormCard').hidden = !admin;
     $('expLockNote').hidden = admin;
 
-    ['inYear', 'inStart', 'inCarry', 'inFee', 'inUnit', 'inRef'].forEach(function (id) {
+    ['inYear', 'inStart', 'inCarry', 'inFee', 'inUnit', 'inRef', 'inTitle', 'inDue', 'inGrace'].forEach(function (id) {
       var el = $(id);
       if (el) el.disabled = !admin;
     });
@@ -1217,6 +1449,11 @@
     if ($('fileImpLabel')) $('fileImpLabel').hidden = !admin;
     var wipeBtn = document.querySelector('[data-act="wipe"]');
     if (wipeBtn) wipeBtn.hidden = !admin;
+
+    /* 공지·문자 발송은 관리자만 */
+    if ($('noticeComposer')) $('noticeComposer').hidden = !(admin && S.noticesOk);
+    if ($('smsSendBox')) $('smsSendBox').hidden = !admin;
+    renderPhoneNote();
   }
 
   /* ---------------- 관리자 로그인 ---------------- */
@@ -1518,6 +1755,26 @@
       S.fee = Math.max(0, C.num(val, 20000)); patch.fee = S.fee;
     } else if (field === 'unit') {
       S.unit = Math.max(0, C.num(val, 10000)); patch.unit = S.unit;
+    } else if (field === 'title') {
+      if (!S.cols.title) { toast('모임 이름 저장은 v5 설정 후에 쓸 수 있어요'); render({ settings: true }); return; }
+      var tt = String(val || '').replace(/\s+/g, ' ').trim().slice(0, 30);
+      S.title = tt;
+      patch.title = tt || TITLE_DEFAULT;
+      applyTitleDom();
+      $('inTitle').value = S.title;
+      $('inTitle').placeholder = TITLE_DEFAULT;
+    } else if (field === 'due') {
+      if (!S.cols.rule) { toast('납부 기한 저장은 v5 설정 후에 쓸 수 있어요'); render({ settings: true }); return; }
+      var dd = parseInt(val, 10);
+      if (!isFinite(dd) || dd < 1 || dd > 31) { toast('납부 기한은 1~31일로 넣어 주세요'); el.value = S.dueDay; return; }
+      S.dueDay = dd; patch.dueDay = dd;
+      V = null;
+    } else if (field === 'grace') {
+      if (!S.cols.rule) { toast('유예 마감 저장은 v5 설정 후에 쓸 수 있어요'); render({ settings: true }); return; }
+      var gg = parseInt(val, 10);
+      if (!isFinite(gg) || gg < 0 || gg > 31) { toast('유예 마감은 0~31일로 넣어 주세요'); el.value = S.graceDay; return; }
+      S.graceDay = gg; patch.graceDay = gg;
+      V = null;
     } else if (field === 'ref') {
       if (val && !C.parseISO(val)) { toast('날짜를 확인해 주세요'); el.value = S.refDate; return; }
       S.refDate = val || '';
@@ -1528,7 +1785,20 @@
     if (field === 'fee') el.value = C.fmt(S.fee);
     if (field === 'unit') el.value = C.fmt(S.unit);
     render({ settings: true });
-    persist(DB.saveSettings(patch), '설정을 저장했어요');
+    persist(DB.saveSettings(patch), field === 'title' ? '모임 이름을 저장했어요' : '설정을 저장했어요');
+  }
+
+  /* 문자 대상 체크박스 (문자 발송 패널) */
+  function smsToggleTarget(i) {
+    if (!isAdmin()) return;
+    var st = smsState(view());
+    var cur = st.list.map(function (x) { return x.index; });
+    var at = cur.indexOf(i);
+    if (at >= 0) cur.splice(at, 1); else cur.push(i);
+    cur.sort(function (a, b) { return a - b; });
+    S.smsSel = cur;
+    S.smsEdited = false;
+    renderSmsSend(view());
   }
 
   function refToToday() {
@@ -1651,7 +1921,7 @@
     }
     var v = view();
     var book = memberBook(v);
-    var name = window.MoimExcel.filename(v.year, new Date());
+    var name = window.MoimExcel.filename(v.year, new Date(), titleNow());
     var btn = document.querySelector('[data-act="xlsx"]');
     function done() {
       if (!btn) return;
@@ -1663,7 +1933,8 @@
       var wb = window.MoimExcel.build({
         settings: {
           year: v.year, startMonth: v.startMonth, baseCarry: v.baseCarry,
-          fee: S.fee, unit: S.unit, refDate: refIso()
+          fee: S.fee, unit: S.unit, refDate: refIso(),
+          title: titleNow(), rule: ruleNow()
         },
         members: S.members, expenses: S.expenses, txns: S.txns, view: v, book: book
       });
@@ -1792,6 +2063,7 @@
     }).then(function (info) {
       SMS.busy = false;
       renderSms();
+      renderSmsAuto();
       return info;
     });
   }
@@ -1826,6 +2098,7 @@
       $('smsRotate').disabled = !info || !isAdmin();
       $('smsRotate').textContent = SMS.rotateArmed ? '정말 새로 발급 (한 번 더)' : '토큰 새로 발급';
     }
+    renderSmsAuto();
   }
 
   function copyValue(text, msg) {
@@ -2365,13 +2638,21 @@
   function wipeAll() {
     if (!isAdmin()) return;
     var empty = {
-      settings: { year: YEAR_DEFAULT, startMonth: START_DEFAULT, baseCarry: 0, fee: 20000, unit: 10000, refDate: '' },
+      settings: {
+        year: YEAR_DEFAULT, startMonth: START_DEFAULT, baseCarry: 0, fee: 20000, unit: 10000,
+        refDate: '', title: '', rule: null
+      },
       members: C.defaultMembers(),
       payments: {},
       expenses: [],
-      txns: []
+      txns: [],
+      clearExtras: true          /* 공지 · 전화번호까지 비운다 */
     };
     $('wipeBox').hidden = true;
+    S.notices = [];
+    S.contacts = {};
+    S.noticeSel = null;
+    S.noticeDel = null;
     DB.replaceAll(empty).then(function () {
       return refreshAll(true);
     }).then(function () {
@@ -2379,6 +2660,352 @@
     }).catch(function (err) {
       toast('지우지 못했어요 — ' + window.MoimBackend.errText(err));
     });
+  }
+
+  /* ============================================================
+     공지 (누구나 읽기 · 관리자만 쓰기/삭제 · 문자 발송 대상 고르기)
+     ============================================================ */
+
+  function allIdx() {
+    var a = [];
+    for (var i = 0; i < memCount(); i++) a.push(i);
+    return a;
+  }
+
+  /* null = 전체, 배열 = 고른 회원 번호 (장부 인원 안의 값만) */
+  function selAll(sel) {
+    if (sel === null || sel === undefined) return allIdx();
+    var out = [];
+    for (var i = 0; i < sel.length; i++) {
+      var v = Math.round(C.num(sel[i], -1));
+      if (v >= 0 && v < memCount() && out.indexOf(v) < 0) out.push(v);
+    }
+    out.sort(function (a, b) { return a - b; });
+    return out;
+  }
+
+  function noticeWhen(iso) {
+    var s = String(iso || '');
+    if (!s) return '';
+    var d = new Date(s);
+    if (isNaN(d.getTime())) return s.slice(0, 10);
+    return (d.getMonth() + 1) + '/' + d.getDate() + ' ' + C.pad2(d.getHours()) + ':' + C.pad2(d.getMinutes());
+  }
+
+  function noticeTargetLabel(n) {
+    if (!n || !n.targets || !n.targets.length) return '전체';
+    var names = n.targets.map(function (i) { return memberName(i) || ('회원 ' + (i + 1)); });
+    if (names.length <= 3) return names.join('·');
+    return names.length + '명';
+  }
+
+  function renderNotice(v) {
+    var admin = isAdmin();
+    var list = S.notices || [];
+
+    /* 상단 배너 — 최신 공지 한 줄 (누구나) */
+    var banner = $('noticeBanner');
+    if (banner) {
+      if (list.length) {
+        var top = list[0];
+        if ($('noticeBannerTitle')) $('noticeBannerTitle').textContent = (top.title || '공지') + ' ';
+        if ($('noticeBannerText')) $('noticeBannerText').textContent = String(top.body || '').replace(/\s+/g, ' ').slice(0, 70);
+        banner.hidden = false;
+      } else {
+        banner.hidden = true;
+      }
+    }
+    if ($('noticeRight')) $('noticeRight').textContent = list.length ? list.length + '건' : '';
+
+    var box = $('noticeBox');
+    if (box) {
+      if (!S.noticesOk) {
+        box.innerHTML = admin
+          ? '<div class="none">공지는 Supabase에 v5 설정(<code>supabase-migrate-v5-settings-sms.sql</code>)을 한 번 실행하면 쓸 수 있어요. 그전에도 장부는 지금처럼 동작합니다.</div>'
+          : '<div class="none">아직 공지가 없어요.</div>';
+      } else if (!list.length) {
+        box.innerHTML = '<div class="none">아직 공지가 없어요.' +
+          (admin ? ' 아래 <b>공지 쓰기</b>에서 첫 공지를 남겨 보세요.' : '') + '</div>';
+      } else {
+        box.innerHTML = list.map(function (n) {
+          var acts = '';
+          if (admin) {
+            acts = (S.noticeDel === n.id)
+              ? '<span class="n-acts"><button type="button" class="ibtn danger" data-act="noticedelok" data-id="' + esc(n.id) + '">삭제</button>' +
+                '<button type="button" class="ibtn" data-act="noticedelcancel">취소</button></span>'
+              : '<span class="n-acts"><button type="button" class="ibtn" data-act="noticesms" data-id="' + esc(n.id) + '">문자</button>' +
+                '<button type="button" class="ibtn" data-act="noticedel" data-id="' + esc(n.id) + '">삭제</button></span>';
+          }
+          return '<div class="nitem">' +
+            '<div class="n-top"><b class="n-title">' + esc(n.title || '공지') + '</b>' +
+            '<span class="n-meta">' + esc(noticeWhen(n.createdAt)) + ' · ' + esc(noticeTargetLabel(n)) +
+            (n.smsSentAt ? ' · 문자 보냄' : '') + '</span>' + acts + '</div>' +
+            '<div class="n-body">' + esc(n.body).replace(/\r?\n/g, '<br>') + '</div></div>';
+        }).join('');
+      }
+    }
+
+    if ($('noticeComposer')) $('noticeComposer').hidden = !(admin && S.noticesOk);
+    renderNoticeTargets();
+    renderSmsSend(v);
+  }
+
+  function renderNoticeTargets() {
+    var box = $('noticeTargets');
+    if (!box) return;
+    if (!isAdmin() || !S.noticesOk) { box.innerHTML = ''; return; }
+    var sel = selAll(S.noticeSel);
+    var withPhone = 0;
+    var html = '';
+    for (var i = 0; i < memCount(); i++) {
+      var on = sel.indexOf(i) >= 0;
+      if (S.contacts[i]) withPhone++;
+      html += '<label class="tgt' + (on ? ' on' : '') + (S.contacts[i] ? '' : ' nophone') + '">' +
+        '<input type="checkbox" data-target="' + i + '"' + (on ? ' checked' : '') + '>' +
+        '<span>' + esc(memberName(i)) + (S.contacts[i] ? '' : ' <em class="tgt-warn">번호 없음</em>') + '</span></label>';
+    }
+    box.innerHTML = html;
+    if ($('noticeTargetNote')) {
+      var parts = [sel.length + '/' + memCount() + '명'];
+      parts.push(sel.length === memCount() ? '전체에게' : (sel.length ? '고른 인원에게만' : '아무도 없음'));
+      parts.push('전화번호 있는 사람 ' + withPhone + '명');
+      $('noticeTargetNote').textContent = parts.join(' · ');
+    }
+  }
+
+  function noticeToggleTarget(i) {
+    if (!isAdmin()) return;
+    var cur = selAll(S.noticeSel);
+    var at = cur.indexOf(i);
+    if (at >= 0) cur.splice(at, 1); else cur.push(i);
+    cur.sort(function (a, b) { return a - b; });
+    S.noticeSel = cur;
+    renderNoticeTargets();
+  }
+
+  function noticeToggleAll() {
+    if (!isAdmin()) return;
+    S.noticeSel = (selAll(S.noticeSel).length === memCount()) ? [] : null;
+    renderNoticeTargets();
+  }
+
+  function saveNotice() {
+    if (!isAdmin()) { toast('관리자만 공지를 쓸 수 있어요'); return; }
+    if (!S.noticesOk) { toast('공지 기능은 v5 설정 후에 쓸 수 있어요'); return; }
+    var txt = $('inNoticeTitle').value.trim();
+    var body = $('inNoticeBody').value.trim();
+    if (!body) { toast('공지 내용을 넣어 주세요'); $('inNoticeBody').focus(); return; }
+    var sel = selAll(S.noticeSel);
+    if (!sel.length) { toast('문자 발송 대상을 한 명 이상 골라 주세요'); return; }
+    var n = {
+      id: newUuid(),
+      title: txt.slice(0, 40),
+      body: body.slice(0, 1000),
+      createdAt: new Date().toISOString(),
+      smsSentAt: '',
+      targets: (sel.length === memCount()) ? null : sel
+    };
+    S.notices.unshift(n);
+    S.noticeSel = null;
+    S.noticeDel = null;
+    $('inNoticeTitle').value = '';
+    $('inNoticeBody').value = '';
+    quietUntil = Date.now() + 1500;
+    render();
+    persist(DB.saveNotice(n), '공지를 올렸어요 — 문자로도 보낼 수 있어요');
+  }
+
+  function deleteNotice(id) {
+    if (!isAdmin()) return;
+    S.notices = (S.notices || []).filter(function (n) { return n.id !== id; });
+    S.noticeDel = null;
+    render();
+    persist(DB.deleteNotice(id), '공지를 지웠어요');
+  }
+
+  /* ============================================================
+     📱 문자 발송 — 지금 문자앱으로 보내기 + 아이폰 단축어 자동화 안내
+     ============================================================ */
+
+  function smsRpcUrl(name) {
+    var base = String((window.MOIM_CONFIG || {}).supabaseUrl || '').replace(/\/+$/, '');
+    return base ? base + '/rest/v1/rpc/' + name : '';
+  }
+
+  function smsNotice() {
+    var list = S.notices || [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].id === S.smsNoticeId) return list[i];
+    }
+    return list.length ? list[0] : null;
+  }
+
+  /* 모드별 대상 목록 · 문구 */
+  function smsState(v) {
+    v = v || view();
+    var kind = S.smsKind || 'unpaid';
+    var universe = [];
+    var i;
+    if (kind === 'unpaid') {
+      universe = C.smsTargets(v, S.month, S.contacts);
+    } else {
+      for (i = 0; i < memCount(); i++) {
+        if (S.contacts[i]) universe.push({ index: i, name: memberName(i), phone: S.contacts[i], shortage: 0 });
+      }
+    }
+    var def = null;
+    var notice = null;
+    if (kind === 'notice') {
+      notice = smsNotice();
+      if (notice && notice.targets && notice.targets.length) def = notice.targets;
+    }
+    var sel = S.smsSel;
+    var list = [];
+    for (i = 0; i < universe.length; i++) {
+      var u = universe[i];
+      var on = (sel === null || sel === undefined)
+        ? (def === null || def.indexOf(u.index) >= 0)
+        : (sel.indexOf(u.index) >= 0);
+      if (on) list.push(u);
+    }
+    var text;
+    if (kind === 'notice') {
+      text = notice ? C.smsText({ kind: 'notice', noticeTitle: notice.title, noticeBody: notice.body })
+        : '아직 보낼 공지가 없어요. 먼저 공지를 써 주세요.';
+    } else if (kind === 'all') {
+      text = C.smsText({ kind: 'digest', title: titleNow(), view: v, month: S.month });
+    } else {
+      text = C.smsText({ kind: 'unpaid', title: titleNow(), view: v, month: S.month });
+    }
+    return { kind: kind, universe: universe, list: list, text: text, notice: notice };
+  }
+
+  function smsUrlOf(phones, text) {
+    var nums = (phones || []).filter(function (p) { return !!p; });
+    if (!nums.length) return '';
+    return 'sms:' + nums.join(',') + '&body=' + encodeURIComponent(String(text || ''));
+  }
+
+  function smsTextCurrent() {
+    var ta = $('smsPreview');
+    return String((ta && ta.value !== undefined ? ta.value : S.smsText) || '');
+  }
+
+  function openSms(phones, text) {
+    var url = smsUrlOf(phones, text);
+    if (!url) { toast('전화번호를 먼저 저장해 주세요'); return; }
+    var a = document.createElement('a');
+    a.href = url;
+    a.rel = 'noopener';
+    a.style.position = 'fixed';
+    a.style.opacity = '0';
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(function () { if (a.parentNode) a.parentNode.removeChild(a); }, 1200);
+    toast('문자앱을 열었어요 — 보내기만 누르면 돼요');
+  }
+
+  function renderSmsSend(v) {
+    var box = $('smsSendBox');
+    if (!box) return;
+    if (!isAdmin()) { box.hidden = true; return; }
+    box.hidden = false;
+
+    var st = smsState(v);
+    var chips = document.querySelectorAll('#smsKindChips button');
+    for (var c = 0; c < chips.length; c++) {
+      chips[c].classList.toggle('on', chips[c].getAttribute('data-k') === st.kind);
+    }
+
+    var who = $('smsWhoBox');
+    if (who) {
+      if (!S.contactsOk) {
+        who.innerHTML = '<div class="tnone">전화번호 저장(v5 설정) 후에 문자를 보낼 수 있어요.</div>';
+      } else if (!st.universe.length) {
+        who.innerHTML = '<div class="tnone">' +
+          (st.kind === 'unpaid' ? '이 달은 보낼 미납자가 없거나 전화번호가 비어 있어요.' : '전화번호가 등록된 회원이 없어요.') +
+          '</div>';
+      } else {
+        who.innerHTML = st.universe.map(function (u) {
+          var on = st.list.some(function (x) { return x.index === u.index; });
+          return '<div class="tgt-row' + (on ? ' on' : '') + '">' +
+            '<label class="tgt"><input type="checkbox" data-target="' + u.index + '"' + (on ? ' checked' : '') + '>' +
+            '<span>' + esc(u.name) + (u.shortage ? ' <em class="tgt-amt">' + money(u.shortage) + '원</em>' : '') + '</span></label>' +
+            '<button type="button" class="ibtn" data-act="smsperson" data-i="' + u.index + '">문자</button>' +
+            '</div>';
+        }).join('');
+      }
+    }
+
+    var ta = $('smsPreview');
+    if (ta) {
+      if (!S.smsEdited) S.smsText = st.text;
+      if (ta !== document.activeElement && ta.value !== S.smsText) ta.value = S.smsText;
+    }
+
+    var withPhone = 0;
+    for (var i = 0; i < memCount(); i++) if (S.contacts[i]) withPhone++;
+    if ($('smsWhoNote')) {
+      $('smsWhoNote').textContent = !S.contactsOk
+        ? 'v5 설정 후 전화번호를 저장하면 여기서 바로 보낼 수 있어요.'
+        : !st.list.length
+          ? '보낼 사람을 한 명 이상 골라 주세요 · 전화번호 등록 ' + withPhone + '명'
+          : st.list.length + '명에게 보냅니다 · 전화번호 등록 ' + withPhone + '명';
+    }
+    if ($('smsOpenNote')) $('smsOpenNote').textContent = st.list.length ? st.list.length + '명 · ' + smsPlus(st.list) : '';
+    renderSmsAuto();
+  }
+
+  /* '010…, 010… 외 3명' 같은 짧은 표시 */
+  function smsPlus(list) {
+    if (!list.length) return '';
+    if (list.length <= 2) return list.map(function (x) { return x.phone; }).join(', ');
+    return list[0].phone + ' 외 ' + (list.length - 1) + '명';
+  }
+
+  function renderSmsAuto() {
+    var info = SMS.info;
+    var token = info ? info.token : '';
+    if ($('smsAutoRows')) $('smsAutoRows').hidden = !info;
+    if ($('autoUnpaidUrl')) $('autoUnpaidUrl').textContent = smsRpcUrl('get_unpaid_sms_targets') || '—';
+    if ($('autoNoticeUrl')) $('autoNoticeUrl').textContent = smsRpcUrl('get_pending_notice_sms') || '—';
+    if ($('autoMarkUrl')) $('autoMarkUrl').textContent = smsRpcUrl('mark_notice_sms_sent') || '—';
+    if ($('autoKey')) $('autoKey').textContent = smsKey() || '—';
+    if ($('autoToken')) $('autoToken').textContent = token || '—';
+    if ($('autoUnpaidBody')) $('autoUnpaidBody').textContent = token ? unpaidBodyText(token) : '—';
+    if ($('autoNoticeBody')) $('autoNoticeBody').textContent = token ? noticeBodyText(token) : '—';
+    if ($('autoState')) {
+      $('autoState').textContent = SMS.busy ? '설정을 불러오는 중…'
+        : SMS.err ? SMS.err
+        : info ? '준비됐어요 — 아래 값을 아이폰 단축어에 넣어 주세요.'
+        : (isAdmin() ? '설정을 불러오는 중…' : '관리자 로그인 후 볼 수 있어요.');
+      $('autoState').classList.toggle('err', !!SMS.err);
+    }
+  }
+
+  function unpaidBodyText(token) {
+    var v = view();
+    return '{"p_token":"' + token + '","p_year":' + v.year + ',"p_month":' + S.month + '}';
+  }
+
+  function noticeBodyText(token) {
+    return '{"p_token":"' + token + '"}';
+  }
+
+  function smsAutoCopy(which) {
+    var info = SMS.info;
+    var token = info ? info.token : '';
+    var text = '';
+    var msg = '복사했어요';
+    if (which === 'unpaid') { text = smsRpcUrl('get_unpaid_sms_targets'); msg = '미납자 Endpoint를 복사했어요'; }
+    else if (which === 'notice') { text = smsRpcUrl('get_pending_notice_sms'); msg = '공지 Endpoint를 복사했어요'; }
+    else if (which === 'mark') { text = smsRpcUrl('mark_notice_sms_sent'); msg = '발송표시 Endpoint를 복사했어요'; }
+    else if (which === 'key') { text = smsKey(); msg = 'apikey를 복사했어요'; }
+    else if (which === 'token') { text = token; msg = 'token을 복사했어요'; }
+    else if (which === 'unpaidbody') { text = token ? unpaidBodyText(token) : ''; msg = '미납자 본문(JSON)을 복사했어요'; }
+    else if (which === 'noticebody') { text = token ? noticeBodyText(token) : ''; msg = '공지 본문(JSON)을 복사했어요'; }
+    if (!text) { toast('먼저 설정을 불러와 주세요'); return; }
+    copyValue(text, msg);
   }
 
   /* ---------------- 이벤트 ---------------- */
@@ -2443,6 +3070,78 @@
       case 'markunpaid': setDay(i, ''); break;
       case 'reset': clearPay(i); break;
       case 'copy': copyText($('noticeText').textContent); break;
+      /* ---------- 공지 ---------- */
+      case 'noticeOpen':
+        setTab('summary');
+        if ($('noticeSec')) $('noticeSec').scrollIntoView({ behavior: 'smooth', block: 'start' });
+        break;
+      case 'noticesave': saveNotice(); break;
+      case 'noticeclear':
+        $('inNoticeTitle').value = '';
+        $('inNoticeBody').value = '';
+        S.noticeSel = null;
+        renderNoticeTargets();
+        break;
+      case 'noticetargetall': noticeToggleAll(); break;
+      case 'noticedel':
+        if (!isAdmin()) return;
+        S.noticeDel = el.dataset.id;
+        renderNotice(view());
+        break;
+      case 'noticedelcancel':
+        S.noticeDel = null;
+        renderNotice(view());
+        break;
+      case 'noticedelok': deleteNotice(el.dataset.id); break;
+      case 'noticesms':
+        if (!isAdmin()) return;
+        S.smsNoticeId = el.dataset.id;
+        S.smsKind = 'notice';
+        S.smsSel = null;
+        S.smsEdited = false;
+        if ($('smsSendBox')) {
+          $('smsSendBox').open = true;
+          loadSmsInfo(false);
+          $('smsSendBox').scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+        renderSmsSend(view());
+        break;
+      /* ---------- 문자 발송 ---------- */
+      case 'smskind':
+        S.smsKind = el.dataset.k || 'unpaid';
+        S.smsSel = null;
+        S.smsEdited = false;
+        renderSmsSend(view());
+        break;
+      case 'smsrefresh':
+        S.smsSel = null;
+        S.smsEdited = false;
+        renderSmsSend(view());
+        break;
+      case 'smsopen': {
+        var stSms = smsState(view());
+        openSms(stSms.list.map(function (x) { return x.phone; }), smsTextCurrent());
+        break;
+      }
+      case 'smsperson': {
+        var pIdx = parseInt(el.dataset.i, 10);
+        var pPhone = S.contacts[pIdx];
+        if (!pPhone) { toast('전화번호를 먼저 저장해 주세요'); return; }
+        var pMon = view().months[(S.month >= 1 && S.month <= 12 ? S.month : 1) - 1];
+        var pRow = pMon ? pMon.rows[pIdx] : null;
+        var pText = (S.smsKind === 'unpaid')
+          ? C.smsText({
+            kind: 'person', title: titleNow(), view: view(), month: S.month,
+            name: memberName(pIdx), shortage: pRow ? pRow.unpaid : 0
+          })
+          : smsTextCurrent();
+        openSms([pPhone], pText);
+        break;
+      }
+      case 'autocopy': smsAutoCopy(el.dataset.copy); break;
+      /* ---------- 벌금 규칙 ---------- */
+      case 'tieradd': tierAdd(); break;
+      case 'tierdel': tierDel(parseInt(el.dataset.i, 10)); break;
       case 'filter':
         S.expFilter = parseInt(el.dataset.m, 10);
         render();
@@ -2603,6 +3302,11 @@
 
     $('memberNames').addEventListener('change', function (e) {
       var el = e.target;
+      if (!el || !el.dataset) return;
+      if (el.dataset.phone !== undefined) {
+        savePhone(parseInt(el.dataset.phone, 10), el.value);
+        return;
+      }
       if (el.dataset.idx === undefined) return;
       if (!isAdmin()) { toast('관리자만 이름을 바꿀 수 있어요'); render({ settings: true }); return; }
       var idx = parseInt(el.dataset.idx, 10);
@@ -2615,8 +3319,45 @@
 
     $('setBox').addEventListener('change', function (e) {
       var el = e.target;
+      if (!el || !el.dataset) return;
       if (el.dataset.set) applySetting(el.dataset.set, el);
     });
+
+    $('setBox').addEventListener('input', function (e) {
+      var el = e.target;
+      if (!el || !el.dataset) return;
+      if (el.dataset.tierFrom !== undefined) { tierInput(parseInt(el.dataset.tierFrom, 10), 'from', el); return; }
+      if (el.dataset.tierUnits !== undefined) { tierInput(parseInt(el.dataset.tierUnits, 10), 'units', el); return; }
+    });
+
+    if ($('noticeTargets')) {
+      $('noticeTargets').addEventListener('change', function (e) {
+        var el = e.target;
+        if (!el || !el.dataset || el.dataset.target === undefined) return;
+        noticeToggleTarget(parseInt(el.dataset.target, 10));
+      });
+    }
+    if ($('smsWhoBox')) {
+      $('smsWhoBox').addEventListener('change', function (e) {
+        var el = e.target;
+        if (!el || !el.dataset || el.dataset.target === undefined) return;
+        smsToggleTarget(parseInt(el.dataset.target, 10));
+      });
+    }
+    if ($('smsPreview')) {
+      $('smsPreview').addEventListener('input', function () {
+        S.smsEdited = true;
+        S.smsText = String($('smsPreview').value || '');
+      });
+    }
+    if ($('smsSendBox')) {
+      $('smsSendBox').addEventListener('toggle', function () {
+        if ($('smsSendBox').open) {
+          loadSmsInfo(false);
+          renderSmsSend(view());
+        }
+      });
+    }
 
     $('expForm').addEventListener('submit', submitExpense);
     $('txnForm').addEventListener('submit', submitTxn);
@@ -2704,7 +3445,23 @@
       view: function () { return view(); },
       book: function () { return memberBook(view()); },
       exportXlsx: exportXlsx,
-      filename: function () { return window.MoimExcel ? window.MoimExcel.filename(view().year, new Date()) : ''; }
+      filename: function () {
+        return window.MoimExcel ? window.MoimExcel.filename(view().year, new Date(), titleNow()) : '';
+      },
+      title: function () { return titleNow(); },
+      rule: function () { return ruleNow(); },
+      notices: function () { return (S.notices || []).slice(); },
+      contacts: function () { return S.contacts; },
+      noticeTargets: function () { return selAll(S.noticeSel); },
+      sms: function () {
+        var st = smsState(view());
+        var phones = st.list.map(function (x) { return x.phone; });
+        var text = smsTextCurrent();
+        return {
+          kind: st.kind, phones: phones, names: st.list.map(function (x) { return x.name; }),
+          text: text, url: smsUrlOf(phones, text)
+        };
+      }
     };
   }
 

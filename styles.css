@@ -650,3 +650,89 @@ body.modal-open { overflow: hidden; }
 .sms-steps code { font-size: 10.5px; background: var(--bg); padding: 1px 4px; border-radius: 4px; }
 .sms-set .hint { font-size: 11px; color: var(--ink3); margin: 9px 0 0; line-height: 1.5; }
 @media (max-width: 380px) { .sms-row { grid-template-columns: 64px minmax(0, 1fr) auto; } }
+
+/* ============================================================
+   v8 — 모임 이름 · 벌금 규칙 · 공지 · 문자 발송
+   ============================================================ */
+
+/* ---------- 모임 이름 ---------- */
+.set-grid .f.wide { grid-column: 1 / -1; }
+.mini-inline { font-style: normal; font-size: 10.5px; font-weight: 500; color: var(--ink3); }
+
+/* ---------- 공지 배너 ---------- */
+.banner.notice {
+  color: var(--ink); border-color: var(--line);
+  background: linear-gradient(180deg, rgba(30, 91, 73, .07), rgba(30, 91, 73, .03));
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+}
+.banner.notice .nb-ico { flex: 0 0 auto; font-size: 14px; }
+.banner.notice .nb-body { flex: 1 1 160px; min-width: 0; display: block; }
+.banner.notice .nb-body b { display: block; }
+.banner.notice .nb-text { display: block; font-size: 11.5px; color: var(--ink2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---------- 공지 목록 ---------- */
+.nitem { border-top: 1px solid var(--line2); padding: 11px 0; }
+.nitem:first-child { border-top: 0; padding-top: 0; }
+.nitem:last-child { padding-bottom: 0; }
+#noticeBox .none { font-size: 12.5px; color: var(--ink3); line-height: 1.6; }
+#noticeBox code { font-family: var(--mono); font-size: 11px; }
+.n-top { display: flex; align-items: baseline; gap: 7px; flex-wrap: wrap; }
+.n-title { font-size: 13.5px; }
+.n-meta { font-size: 10.5px; color: var(--ink3); font-family: var(--mono); }
+.n-acts { margin-left: auto; display: flex; gap: 4px; }
+.n-body {
+  margin-top: 4px; font-size: 12.5px; line-height: 1.62; color: var(--ink2);
+  word-break: keep-all; overflow-wrap: anywhere; -webkit-user-select: text; user-select: text;
+}
+.set-grid1 { padding: 12px 13px; display: flex; flex-direction: column; gap: 9px; }
+
+/* ---------- 대상 고르기 ---------- */
+.targets { display: flex; flex-wrap: wrap; gap: 6px; }
+.targets .tnone { font-size: 11.5px; color: var(--ink3); }
+.tgt {
+  display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--ink2);
+  background: var(--field); border: 1px solid var(--line); border-radius: 999px; padding: 5px 10px 5px 7px;
+  cursor: pointer; max-width: 100%;
+}
+.tgt.on { border-color: var(--brand); color: var(--brand); background: var(--ok-bg); }
+.tgt.nophone { opacity: .72; }
+.tgt span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tgt-warn { font-style: normal; font-size: 10px; color: var(--un); }
+.tgt-amt { font-style: normal; font-size: 10.5px; font-family: var(--mono); color: var(--stamp); }
+.tgt-note { font-size: 11px; color: var(--ink3); line-height: 1.45; }
+.tgt-row {
+  display: flex; align-items: center; gap: 6px; padding: 6px 9px;
+  background: var(--field); border: 1px solid var(--line); border-radius: 10px; margin-bottom: 5px;
+}
+.tgt-row.on { border-color: rgba(30, 91, 73, .45); background: var(--ok-bg); }
+.tgt-row .tgt { border: 0; background: none; padding: 0; flex: 1 1 auto; }
+.tgt-row .ibtn { flex: 0 0 auto; }
+
+/* ---------- 벌금 규칙 ---------- */
+.rule-box { padding: 2px 13px 13px; }
+.rule-h { font-size: 12px; font-weight: 700; color: var(--ink2); padding: 12px 0 2px; }
+.set-grid.rule-grid { padding: 6px 0 0; }
+p.set-note.rule-note { padding: 6px 0 8px; }
+.tier-box { display: block; }
+.tier-rows { display: flex; flex-direction: column; gap: 6px; margin-top: 2px; }
+.tier-row { display: flex; align-items: center; gap: 5px; }
+.tier-row input[type="number"] { width: 62px; flex: 0 0 auto; padding: 6px 7px; font-size: 12.5px; text-align: center; }
+.tier-k {
+  flex: 0 0 auto; width: 17px; text-align: center; font-size: 10.5px; font-weight: 700;
+  color: var(--ink3); font-family: var(--mono);
+}
+.tier-u { flex: 0 0 auto; font-size: 11px; color: var(--ink2); }
+.tier-del { flex: 0 0 auto; width: 28px; font-size: 14px; line-height: 1; padding: 0 0 1px; color: var(--un); }
+.tier-rows .tnone { font-size: 11.5px; color: var(--ink3); }
+
+/* ---------- 명단 전화번호 ---------- */
+.names .mphone { margin-top: 4px; font-size: 12px; padding: 6px 8px; font-family: var(--mono); }
+
+/* ---------- 문자 발송 ---------- */
+#smsSendBox .sms-body { padding: 4px 13px 13px; }
+#smsSendBox .sms-lead { font-size: 11.5px; }
+#smsSendBox .chips { margin: 2px 0 8px; }
+.sms-auto { margin-top: 14px; border-top: 1px solid var(--line2); padding-top: 10px; }
+.sms-auto .rule-h { padding-top: 0; }
+.sms-auto .sms-rows { margin-top: 6px; }
+#smsPreview { font-size: 12.5px; line-height: 1.55; }

@@ -24,8 +24,62 @@
     members: 'moim_members',
     payments: 'moim_payments',
     expenses: 'moim_expenses',
-    txns: 'moim_transactions'
+    txns: 'moim_transactions',
+    notices: 'moim_notices',
+    contacts: 'moim_member_contacts'
   };
+
+  var V5_FILE = 'supabase-migrate-v5-settings-sms.sql';
+
+  /* v5(제목·벌금 규칙·공지·연락처)를 아직 안 만들었을 때 */
+  function v5Missing(what) {
+    var e = new Error((what || '이 기능') + ' 저장은 Supabase에 v5 설정이 필요해요. ' +
+      'SQL Editor에서 ' + V5_FILE + ' 을 한 번 실행해 주세요.');
+    e.code = 'v5_missing';
+    return e;
+  }
+
+  function isV5Missing(e) {
+    return !!(e && (e.code === 'v5_missing' || /v5_missing/.test(String(e.message || ''))));
+  }
+
+  /* PostgREST 가 int[] 를 '{1,2}' 문자열로 줄 때도 읽는다 */
+  function pgIntArray(v) {
+    if (v === null || v === undefined) return null;
+    if (Array.isArray(v)) {
+      return v.map(function (x) { return Math.round(C.num(x, -1)); })
+        .filter(function (x) { return x >= 0; });
+    }
+    var s = String(v).trim();
+    if (!s) return null;
+    if (s.charAt(0) === '{') s = s.slice(1, -1);
+    if (!s.trim()) return [];
+    return s.split(',').map(function (x) { return Math.round(C.num(x, -1)); })
+      .filter(function (x) { return x >= 0; });
+  }
+
+  /* moim_settings 한 줄 → 벌금 규칙 (칸이 아직 없으면 null = 기본 규칙) */
+  function ruleFromRow(st) {
+    if (!st) return null;
+    var hasTiers = Object.prototype.hasOwnProperty.call(st, 'tiers');
+    var due = st.due_day;
+    var grace = st.grace_day;
+    if (due === undefined) due = null;
+    if (grace === undefined) grace = null;
+    if (due === null && grace === null && (!hasTiers || st.tiers === null || st.tiers === undefined)) return null;
+    var out = {};
+    var tiers = null;
+    if (hasTiers && st.tiers !== null && st.tiers !== undefined) {
+      if (Array.isArray(st.tiers)) tiers = st.tiers;
+      else if (typeof st.tiers === 'string') {
+        try { tiers = JSON.parse(st.tiers); } catch (e) { tiers = null; }
+      }
+    }
+    if (due !== null) out.dueDay = Math.round(C.num(due, 5));
+    if (grace !== null) out.graceDay = Math.round(C.num(grace, 7));
+    if (tiers) out.tiers = tiers;
+    return out;
+  }
 
   /* moim_transactions(개인별 입출금 원장) 표가 아직 없을 때(42P01 · schema cache ……)
      앱을 깨지 않고 옛 방식으로 돌리기 위한 판별 */
@@ -105,7 +159,10 @@
       baseCarry: st ? C.num(st.base_carry, 0) : 0,
       fee: st ? C.num(st.fee, 20000) : 20000,
       unit: st ? C.num(st.unit, 10000) : 10000,
-      refDate: (st && st.ref_date) ? String(st.ref_date).slice(0, 10) : ''
+      refDate: (st && st.ref_date) ? String(st.ref_date).slice(0, 10) : '',
+      /* 모임 이름 (v5). 칸이 없으면 앱이 기본 이름을 쓴다. */
+      title: (st && st.title !== null && st.title !== undefined) ? String(st.title) : '',
+      rule: ruleFromRow(st)
     };
 
     var members = [];
@@ -175,7 +232,42 @@
       return String(a.id).localeCompare(String(b.id));
     });
 
-    return { settings: settings, members: members, payments: payments, expenses: expenses, txns: txns };
+    return {
+      settings: settings,
+      members: members,
+      payments: payments,
+      expenses: expenses,
+      txns: txns,
+      notices: noticesFrom(rows.notices),
+      contacts: contactsFrom(rows.contacts)
+    };
+  }
+
+  /* moim_notices 행 → 화면용 (공지 · 발송 대상) */
+  function noticesFrom(rows) {
+    return (rows || []).map(function (n) {
+      return {
+        id: String(n.id === null || n.id === undefined ? '' : n.id),
+        title: String(n.title === null || n.title === undefined ? '' : n.title),
+        body: String(n.body === null || n.body === undefined ? '' : n.body),
+        createdAt: n.created_at ? String(n.created_at) : '',
+        smsSentAt: n.sms_sent_at ? String(n.sms_sent_at) : '',
+        /* null · 빈 배열 = 전체, 값이 있으면 그 회원에게만 */
+        targets: pgIntArray(n.target_member_idxs)
+      };
+    }).filter(function (n) { return !!n.id; });
+  }
+
+  /* moim_member_contacts 행 → { 회원번호: 전화번호 } */
+  function contactsFrom(rows) {
+    var out = {};
+    (rows || []).forEach(function (c) {
+      var idx = Math.round(C.num(c.member_idx, -1));
+      if (idx < 0) return;
+      var ph = String(c.phone === null || c.phone === undefined ? '' : c.phone).trim();
+      if (ph) out[idx] = ph;
+    });
+    return out;
   }
 
   /* ---------- Supabase 모드 ---------- */
@@ -190,6 +282,10 @@
     var reloadTimer = null;
     var txnsSupported = false;
     var txnsKnown = false;
+    var noticesSupported = false;
+    var contactsSupported = false;
+    var titleSupported = false;
+    var ruleSupported = false;
 
     function emitAuth() {
       if (hooks.onAuth) hooks.onAuth(!!session, (session && session.user && session.user.email) || '');
@@ -212,12 +308,21 @@
       } catch (e) {
         txReq = Promise.resolve({ data: [], error: { code: '42P01', message: 'moim_transactions does not exist' } });
       }
+      /* 공지(v5) — 표가 없으면 없는 대로 (앱은 안내만) */
+      var noticeReq;
+      try {
+        noticeReq = client.from(T.notices).select('*').order('created_at', { ascending: false });
+      } catch (e) {
+        noticeReq = Promise.resolve({ data: [], error: { code: '42P01', message: 'moim_notices does not exist' } });
+      }
       return Promise.all([
         client.from(T.settings).select('*').limit(1),
         client.from(T.members).select('*').order('idx', { ascending: true }),
         client.from(T.payments).select('*'),
         client.from(T.expenses).select('*').order('spent_on', { ascending: false }),
-        txReq
+        txReq,
+        noticeReq,
+        loadContacts()
       ]).then(function (res) {
         var out = res.slice(0, 4).map(check);
         var tr = res[4] || {};
@@ -230,10 +335,47 @@
           txnsKnown = true;
           txRows = tr.data || [];
         }
+        /* 공지 */
+        var nr = res[5] || {};
+        var noticeRows = [];
+        if (nr.error) {
+          if (isMissingRelation(nr.error)) noticesSupported = false;
+          else throw nr.error;
+        } else {
+          noticesSupported = true;
+          noticeRows = nr.data || [];
+        }
+        /* 전화번호 (관리자만 · RPC 가 없으면 빈 값) */
+        var cr = res[6] || { rows: [], ok: false };
+        contactsSupported = !!cr.ok;
+        /* 설정 칸(제목 · 벌금 규칙)이 있는지 */
+        var stRow = (out[0] && out[0][0]) || null;
+        titleSupported = !!(stRow && Object.prototype.hasOwnProperty.call(stRow, 'title'));
+        ruleSupported = !!(stRow && (Object.prototype.hasOwnProperty.call(stRow, 'due_day') ||
+          Object.prototype.hasOwnProperty.call(stRow, 'grace_day') ||
+          Object.prototype.hasOwnProperty.call(stRow, 'tiers')));
         if (hooks.onCapability) hooks.onCapability(txnsSupported, txnsKnown);
         return toState({
-          settings: out[0], members: out[1], payments: out[2], expenses: out[3], txns: txRows
+          settings: out[0], members: out[1], payments: out[2], expenses: out[3], txns: txRows,
+          notices: noticeRows, contacts: cr.rows
         });
+      });
+    }
+
+    /* 관리자 전화번호 — 표는 RLS 로 잠겨 있어 함수로만 읽는다 */
+    function loadContacts() {
+      if (!session || typeof client.rpc !== 'function') return Promise.resolve({ rows: [], ok: false });
+      var req;
+      try {
+        req = client.rpc('get_member_contacts');
+      } catch (e) {
+        return Promise.resolve({ rows: [], ok: false });
+      }
+      return req.then(function (r) {
+        if (r && r.error) return { rows: [], ok: false };
+        return { rows: Array.isArray(r && r.data) ? r.data : [], ok: true };
+      }).catch(function () {
+        return { rows: [], ok: false };
       });
     }
 
@@ -246,6 +388,26 @@
       if ('fee' in patch) row.fee = Math.max(0, Math.round(C.num(patch.fee, 20000)));
       if ('unit' in patch) row.unit = Math.max(0, Math.round(C.num(patch.unit, 10000)));
       if ('refDate' in patch) row.ref_date = patch.refDate ? String(patch.refDate).slice(0, 10) : null;
+
+      /* 모임 이름 (v5) */
+      if ('title' in patch) {
+        if (!titleSupported) return Promise.reject(v5Missing('모임 이름'));
+        var t = String(patch.title === null || patch.title === undefined ? '' : patch.title)
+          .replace(/\s+/g, ' ').trim().slice(0, 30);
+        row.title = t || '쎄리자 회비 장부';
+      }
+      /* 납부 기한 · 유예 · 구간별 벌금 (v5) */
+      if ('dueDay' in patch || 'graceDay' in patch || 'tiers' in patch) {
+        if (!ruleSupported) return Promise.reject(v5Missing('납부 기한·벌금 규칙'));
+        var nr = C.normRule({
+          dueDay: ('dueDay' in patch) ? patch.dueDay : (patch.rule ? patch.rule.dueDay : 5),
+          graceDay: ('graceDay' in patch) ? patch.graceDay : (patch.rule ? patch.rule.graceDay : 7),
+          tiers: ('tiers' in patch) ? patch.tiers : (patch.rule ? patch.rule.tiers : null)
+        });
+        row.due_day = nr.dueDay;
+        row.grace_day = nr.graceDay;
+        row.tiers = nr.tiers;
+      }
 
       return client.from(T.settings).update(row).eq('id', 1).select('id').then(function (r) {
         check(r);
@@ -506,14 +668,86 @@
       }, Promise.resolve(null));
     }
 
+    /* ---------- 공지 (moim_notices) — 누구나 읽고 관리자만 쓴다 ---------- */
+    function saveNotice(n) {
+      var no = needAdmin(); if (no) return no;
+      if (!noticesSupported) return Promise.reject(v5Missing('공지'));
+      var row = {
+        id: String(n.id),
+        title: String(n.title === null || n.title === undefined ? '' : n.title).slice(0, 60),
+        body: String(n.body === null || n.body === undefined ? '' : n.body).slice(0, 2000),
+        created_at: n.createdAt || new Date().toISOString(),
+        /* null = 전체, 배열 = 고른 회원에게만 */
+        target_member_idxs: (n.targets === null || n.targets === undefined) ? null : n.targets
+      };
+      return client.from(T.notices).upsert(row, { onConflict: 'id' }).then(check);
+    }
+
+    function deleteNotice(id) {
+      var no = needAdmin(); if (no) return no;
+      if (!noticesSupported) return Promise.reject(v5Missing('공지'));
+      return client.from(T.notices).delete().eq('id', String(id)).then(check);
+    }
+
+    function markNoticeSent(id) {
+      var no = needAdmin(); if (no) return no;
+      if (!noticesSupported) return Promise.reject(v5Missing('공지'));
+      return client.from(T.notices).update({ sms_sent_at: new Date().toISOString() })
+        .eq('id', String(id)).then(check);
+    }
+
+    /* ---------- 전화번호 (moim_member_contacts) — 관리자만, 함수로만 ---------- */
+    function getMemberContacts() {
+      var no = needAdmin(); if (no) return no;
+      if (typeof client.rpc !== 'function') return Promise.reject(v5Missing('전화번호'));
+      return client.rpc('get_member_contacts').then(function (r) {
+        if (r && r.error) {
+          if (isMissingFunction(r.error) || isMissingRelation(r.error)) throw v5Missing('전화번호');
+          throw new Error(errText(r.error));
+        }
+        contactsSupported = true;
+        return contactsFrom(Array.isArray(r && r.data) ? r.data : []);
+      });
+    }
+
+    function setMemberPhone(idx, phone) {
+      var no = needAdmin(); if (no) return no;
+      if (typeof client.rpc !== 'function') return Promise.reject(v5Missing('전화번호'));
+      var i = Math.round(C.num(idx, -1));
+      if (i < 0) return Promise.reject(new Error('없는 회원 번호예요'));
+      return client.rpc('set_member_phone', {
+        p_idx: i,
+        p_phone: String(phone === null || phone === undefined ? '' : phone)
+      }).then(function (r) {
+        if (r && r.error) {
+          if (isMissingFunction(r.error) || isMissingRelation(r.error)) throw v5Missing('전화번호');
+          throw new Error(errText(r.error));
+        }
+        var d = (r && r.data);
+        if (Array.isArray(d)) d = d[0];
+        contactsSupported = true;
+        return { index: i, phone: String((d && d.phone) || '') };
+      });
+    }
+
     /* 백업 복원 · 전체 지우기: 서버 기록을 통째로 바꾼다 */
     function replaceAll(state) {
       var no = needAdmin(); if (no) return no;
       var s = state.settings;
-      return saveSettings({
+      var patch = {
         year: s.year, startMonth: s.startMonth, baseCarry: s.baseCarry,
         fee: s.fee, unit: s.unit, refDate: s.refDate || ''
-      }).then(function () {
+      };
+      /* 전체 지우기는 모임 이름·벌금 규칙도 기본값으로 되돌린다 */
+      if (state.clearExtras) {
+        if (titleSupported) patch.title = '';
+        if (ruleSupported) {
+          patch.dueDay = C.DEFAULT_RULE.dueDay;
+          patch.graceDay = C.DEFAULT_RULE.graceDay;
+          patch.tiers = C.DEFAULT_RULE.tiers;
+        }
+      }
+      return saveSettings(patch).then(function () {
         return Promise.all(state.members.map(function (nm, i) { return saveMember(i, nm); }));
       }).then(function () {
         return client.from(T.payments).delete().gte('year', 1900).then(check);
@@ -554,6 +788,22 @@
         var list = state.txns || [];
         if (!list.length) return null;
         return client.from(T.txns).insert(list.map(txnRow)).then(check);
+      }).then(function () {
+        /* 전체 지우기는 공지·전화번호까지 비운다 (백업 복원은 건드리지 않는다) */
+        if (!state.clearExtras) return null;
+        var chain = Promise.resolve(null);
+        if (noticesSupported) chain = chain.then(function () { return client.from(T.notices).delete().neq('id', '').then(check); });
+        if (contactsSupported) {
+          /* 전화번호 표는 RLS 로 잠겨 있어 직접 지우지 못한다 → 함수로 비운다 */
+          chain = chain.then(function () {
+            if (typeof client.rpc !== 'function') return null;
+            return client.rpc('clear_member_phones').then(function (r) {
+              if (r && r.error && !isMissingFunction(r.error) && !isMissingRelation(r.error)) throw r.error;
+              return null;
+            });
+          });
+        }
+        return chain;
       });
     }
 
@@ -642,6 +892,7 @@
       channel = client.channel('moim-dues-live');
       var tables = [T.settings, T.members, T.payments, T.expenses];
       if (txnsSupported) tables = tables.concat([T.txns]);
+      if (noticesSupported) tables = tables.concat([T.notices]);
       tables.forEach(function (t) {
         channel = channel.on('postgres_changes', { event: '*', schema: 'public', table: t }, scheduleReload);
       });
@@ -676,10 +927,19 @@
       saveTxnPatch: saveTxnPatch,
       deleteTxn: deleteTxn,
       syncPayment: syncPayment,
+      saveNotice: saveNotice,
+      deleteNotice: deleteNotice,
+      markNoticeSent: markNoticeSent,
+      getMemberContacts: getMemberContacts,
+      setMemberPhone: setMemberPhone,
       getSmsWebhookInfo: getSmsWebhookInfo,
       updateSmsConfig: updateSmsConfig,
       txnsSupported: function () { return txnsSupported; },
       txnsKnown: function () { return txnsKnown; },
+      noticesSupported: function () { return noticesSupported; },
+      contactsSupported: function () { return contactsSupported; },
+      titleSupported: function () { return titleSupported; },
+      ruleSupported: function () { return ruleSupported; },
       replaceAll: replaceAll,
       subscribe: subscribe,
       unsubscribe: unsubscribe,
@@ -742,10 +1002,19 @@
       saveTxnPatch: readOnly,
       deleteTxn: readOnly,
       syncPayment: readOnly,
+      saveNotice: readOnly,
+      deleteNotice: readOnly,
+      markNoticeSent: readOnly,
+      getMemberContacts: function () { return Promise.resolve({}); },
+      setMemberPhone: readOnly,
       getSmsWebhookInfo: function () { return Promise.reject(smsMissing()); },
       updateSmsConfig: readOnly,
       txnsSupported: function () { return true; },
       txnsKnown: function () { return true; },
+      noticesSupported: function () { return false; },
+      contactsSupported: function () { return false; },
+      titleSupported: function () { return false; },
+      ruleSupported: function () { return false; },
       replaceAll: readOnly,
       subscribe: function () {},
       unsubscribe: function () {},
@@ -772,6 +1041,11 @@
     create: create,
     errText: errText,
     toState: toState,
+    noticesFrom: noticesFrom,
+    contactsFrom: contactsFrom,
+    pgIntArray: pgIntArray,
+    ruleFromRow: ruleFromRow,
+    isV5Missing: isV5Missing,
     demoState: demoState,
     isMissingFunction: isMissingFunction
   };

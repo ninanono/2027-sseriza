@@ -132,6 +132,33 @@
 
   function yes(v) { return v === undefined || v === null ? '' : v; }
 
+  var TITLE_DEFAULT = '쎄리자 회비 장부';
+
+  function titleOf(s) {
+    var t = String((s && s.title) || '').replace(/\s+/g, ' ').trim();
+    return t || TITLE_DEFAULT;
+  }
+
+  /* 벌금 규칙을 엑셀 안내 줄로 (기본값이면 예전과 같은 문장) */
+  function ruleSummary(rule) {
+    var C = root.MoimCore;
+    if (!C || !C.normRule) return '';
+    var r = C.normRule(rule);
+    var head = '매월 ' + r.dueDay + '일까지 입금';
+    head += (r.graceDay > r.dueDay)
+      ? '(' + (r.dueDay + 1) + '~' + r.graceDay + '일 유예)'
+      : '(유예 없음) ' + (r.dueDay + 1) + '일부터 연체';
+    if (!r.tiers.length) return head + ' · 연체 벌금 없음';
+    var segs = [];
+    for (var i = 0; i < r.tiers.length; i++) {
+      var t = r.tiers[i];
+      var nxt = r.tiers[i + 1];
+      var to = nxt ? (nxt.fromDay - 1) : 31;
+      segs.push(t.fromDay + (to > t.fromDay ? '~' + to : '') + '일 ' + (t.units ? '+' + t.units + '단위' : '0원'));
+    }
+    return head + ' · ' + segs.join(' · ');
+  }
+
   /* ============================================================
      1) 요약_이월금
      ============================================================ */
@@ -153,7 +180,7 @@
 
     var sub = v.year + '년 · ' + v.startMonth + '월부터 집계 · ' + members.length + '명 · 회비 ' +
       fmt(s.fee) + '원 / 벌금 ' + fmt(s.unit) + '원 · ' + v.refDate + ' 기준';
-    title(ws, 8, '쎄리자 회비 장부 ' + v.year + '년', sub);
+    title(ws, 8, titleOf(s) + ' ' + v.year + '년', sub);
 
     /* ---- 모임 규칙 ---- */
     var r = 4;
@@ -175,7 +202,7 @@
       styleRange(ws, rr, 3, rr, 8, { fill: SOFT_BG });
     });
     put(ws, 11, 1, '규칙', { bold: true, fill: SOFT_BG });
-    put(ws, 11, 2, '매월 5일까지 입금(6~7일 유예) · 8~14일 +1단위 · 15~21일 +2단위 · 22~28일 +3단위 · 29일 이후·미납 +4단위',
+    put(ws, 11, 2, ruleSummary(s.rule),
       { size: 9.5, fill: SOFT_BG, wrap: true });
     ws.mergeCells(11, 2, 11, 8);
     styleRange(ws, 11, 2, 11, 8, { size: 9.5, fill: SOFT_BG, wrap: true });
@@ -685,10 +712,12 @@
      공개 API
      ============================================================ */
 
-  function filename(year, now) {
+  function filename(year, now, title) {
     var d = now || new Date();
     var stamp = d.getFullYear() + pad2(d.getMonth() + 1) + pad2(d.getDate());
-    return '모임회비_장부_' + year + '년_' + stamp + '.xlsx';
+    var name = String(title || '').replace(/[\\/:*?"<>|\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!name) name = TITLE_DEFAULT;
+    return name + '_' + year + '년_' + stamp + '.xlsx';
   }
 
   function build(opts) {
@@ -696,11 +725,12 @@
     opts = opts || {};
     var views = opts.views || {};
     var wb = new root.ExcelJS.Workbook();
-    wb.creator = '쎄리자 회비 장부';
-    wb.lastModifiedBy = '쎄리자 회비 장부';
+    var name = titleOf(opts.settings || {});
+    wb.creator = name;
+    wb.lastModifiedBy = name;
     wb.created = opts.now || new Date();
     wb.modified = wb.created;
-    wb.title = '쎄리자 회비 장부 ' + (opts.view ? opts.view.year : '') + '년';
+    wb.title = name + ' ' + (opts.view ? opts.view.year : '') + '년';
 
     /* 앱 화면에서 만든 계산 결과를 그대로 쓴다 */
     var d = {
@@ -721,6 +751,8 @@
   root.MoimExcel = {
     build: build,
     filename: filename,
+    titleOf: titleOf,
+    ruleSummary: ruleSummary,
     sheetNames: [S1, S2, S3, S4],
     statusStyle: STATUS_STYLE
   };
