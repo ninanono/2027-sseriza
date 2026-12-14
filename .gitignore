@@ -1,0 +1,9 @@
+tests/work/
+__pycache__/
+*.pyc
+_harness.html
+_preview.html
+_ocrstub.html
+_shot.html
+_shot2.html
+_cssprobe.html

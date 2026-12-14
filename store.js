@@ -13,8 +13,21 @@
     settings: 'moim_settings',
     members: 'moim_members',
     payments: 'moim_payments',
-    expenses: 'moim_expenses'
+    expenses: 'moim_expenses',
+    txns: 'moim_transactions'
   };
+
+  /* moim_transactions(개인별 입출금 원장) 표가 아직 없을 때(42P01 · schema cache ……)
+     앱을 깨지 않고 옛 방식으로 돌리기 위한 판별 */
+  function isMissingRelation(e) {
+    if (!e) return false;
+    var m = String(e.message || e.error_description || e.error || e);
+    var code = String(e.code || e.status || '');
+    if (code === '42P01' || code === 'PGRST205') return true;
+    if (/does not exist/i.test(m)) return true;
+    if (/Could not find the table|Could not find the '.*' column|schema cache/i.test(m)) return true;
+    return false;
+  }
 
   function cfg() {
     var c = root.MOIM_CONFIG || {};
@@ -31,6 +44,9 @@
     if (!e) return '알 수 없는 오류가 났어요';
     var m = String(e.message || e.error_description || e.error || e || '');
     var code = String(e.code || e.status || '');
+    if (/member_idx/i.test(m) && /column|schema cache/i.test(m)) {
+      return '지출의 관련 회원 칸이 아직 없어요. supabase-migrate-v2.sql을 SQL Editor에서 실행해 주세요.';
+    }
     if (code === '42P01' || /does not exist|Could not find the table|schema cache/i.test(m)) {
       return 'Supabase에 표가 아직 없어요. supabase-setup.sql을 SQL Editor에서 실행해 주세요.';
     }
@@ -80,17 +96,43 @@
     });
 
     var expenses = (rows.expenses || []).map(function (x) {
+      var mi = (x.member_idx === null || x.member_idx === undefined) ? null : Math.round(C.num(x.member_idx, -1));
+      if (mi !== null && (mi < 0 || mi >= N)) mi = null;
       return {
         id: String(x.id == null ? '' : x.id),
         date: String(x.spent_on || '').slice(0, 10),
         desc: String(x.description || ''),
         amount: Math.max(0, C.num(x.amount, 0)),
         method: String(x.method || '기타'),
-        memo: String(x.memo || '')
+        memo: String(x.memo || ''),
+        memberIdx: mi
       };
     }).filter(function (x) { return !!C.parseISO(x.date); });
 
-    return { settings: settings, members: members, payments: payments, expenses: expenses };
+    var txns = (rows.txns || []).map(function (t) {
+      var p = C.parseISO(String(t.tx_date || '').slice(0, 10));
+      if (!p) return null;
+      var idx = (t.member_idx === null || t.member_idx === undefined) ? null : Math.round(C.num(t.member_idx, -1));
+      if (idx !== null && (idx < 0 || idx >= N)) idx = null;
+      return {
+        id: String(t.id == null ? '' : t.id),
+        date: String(t.tx_date).slice(0, 10),
+        year: Math.round(C.num(t.year, p.y)),
+        month: Math.round(C.num(t.month, p.m)),
+        memberIdx: idx,
+        kind: t.kind === 'out' ? 'out' : 'in',
+        category: String(t.category || '회비'),
+        description: String(t.description || ''),
+        amount: Math.max(0, C.num(t.amount, 0)),
+        source: String(t.source || 'manual'),
+        memo: String(t.memo || '')
+      };
+    }).filter(Boolean).sort(function (a, b) {
+      if (a.date !== b.date) return a.date < b.date ? -1 : 1;
+      return String(a.id).localeCompare(String(b.id));
+    });
+
+    return { settings: settings, members: members, payments: payments, expenses: expenses, txns: txns };
   }
 
   /* ---------- Supabase 모드 ---------- */
@@ -103,6 +145,8 @@
     var session = null;
     var channel = null;
     var reloadTimer = null;
+    var txnsSupported = false;
+    var txnsKnown = false;
 
     function emitAuth() {
       if (hooks.onAuth) hooks.onAuth(!!session, (session && session.user && session.user.email) || '');
@@ -119,15 +163,33 @@
     }
 
     function load() {
+      var txReq;
+      try {
+        txReq = client.from(T.txns).select('*').order('tx_date', { ascending: true });
+      } catch (e) {
+        txReq = Promise.resolve({ data: [], error: { code: '42P01', message: 'moim_transactions does not exist' } });
+      }
       return Promise.all([
         client.from(T.settings).select('*').limit(1),
         client.from(T.members).select('*').order('idx', { ascending: true }),
         client.from(T.payments).select('*'),
-        client.from(T.expenses).select('*').order('spent_on', { ascending: false })
+        client.from(T.expenses).select('*').order('spent_on', { ascending: false }),
+        txReq
       ]).then(function (res) {
-        var out = res.map(check);
+        var out = res.slice(0, 4).map(check);
+        var tr = res[4] || {};
+        var txRows = [];
+        if (tr.error) {
+          if (isMissingRelation(tr.error)) { txnsSupported = false; txnsKnown = true; }
+          else throw tr.error;
+        } else {
+          txnsSupported = true;
+          txnsKnown = true;
+          txRows = tr.data || [];
+        }
+        if (hooks.onCapability) hooks.onCapability(txnsSupported, txnsKnown);
         return toState({
-          settings: out[0], members: out[1], payments: out[2], expenses: out[3]
+          settings: out[0], members: out[1], payments: out[2], expenses: out[3], txns: txRows
         });
       });
     }
@@ -181,19 +243,141 @@
 
     function saveExpense(x) {
       var no = needAdmin(); if (no) return no;
-      return client.from(T.expenses).upsert({
+      var row = {
         id: String(x.id),
         spent_on: String(x.date).slice(0, 10),
         description: String(x.desc || '').slice(0, 80),
         amount: Math.max(0, Math.round(C.num(x.amount, 0))),
         method: String(x.method || '기타'),
         memo: String(x.memo || '')
-      }, { onConflict: 'id' }).then(check);
+      };
+      /* 관련 회원은 migrate-v2 로 moim_expenses.member_idx 칸이 생긴 뒤에만 보낸다 */
+      var mi = (x.memberIdx === null || x.memberIdx === undefined) ? null : Math.round(C.num(x.memberIdx, -1));
+      if (mi !== null && (mi < 0 || mi >= N)) mi = null;
+      if (txnsSupported) row.member_idx = mi;
+      return client.from(T.expenses).upsert(row, { onConflict: 'id' }).then(check);
     }
 
     function deleteExpense(id) {
       var no = needAdmin(); if (no) return no;
       return client.from(T.expenses).delete().eq('id', String(id)).then(check);
+    }
+
+    /* ---------- 개인별 입출금 원장 (moim_transactions) ---------- */
+    function txnRow(t) {
+      var p = C.parseISO(String(t.date || '').slice(0, 10)) || C.parseISO(C.todayISO());
+      var idx = (t.memberIdx === null || t.memberIdx === undefined) ? null : Math.round(C.num(t.memberIdx, -1));
+      if (idx !== null && (idx < 0 || idx >= N)) idx = null;
+      var kind = t.kind === 'out' ? 'out' : 'in';
+      return {
+        id: String(t.id || C.newTxnId()),
+        year: p.y,
+        month: p.m,
+        member_idx: idx,
+        tx_date: p.y + '-' + C.pad2(p.m) + '-' + C.pad2(p.d),
+        kind: kind,
+        category: String(t.category || (kind === 'out' ? '지출' : '회비')).slice(0, 20),
+        description: String(t.description || '').slice(0, 60),
+        amount: Math.max(0, Math.round(C.num(t.amount, 0))),
+        source: String(t.source || 'manual').slice(0, 20),
+        memo: String(t.memo || '').slice(0, 80)
+      };
+    }
+
+    /* 그 달 그 회원의 입금 합계·가장 늦은 입금일을 moim_payments 에도 맞춰 둔다 */
+    function syncPayment(year, month, idx) {
+      if (!txnsSupported || idx === null || idx === undefined) return Promise.resolve(null);
+      return client.from(T.txns).select('*')
+        .match({ year: year, month: month, member_idx: idx, kind: 'in' })
+        .then(function (r) {
+          var rows = check(r) || [];
+          var sum = 0, maxDay = 0;
+          rows.forEach(function (x) {
+            sum += Math.max(0, Math.round(C.num(x.amount, 0)));
+            var p = C.parseISO(String(x.tx_date || '').slice(0, 10));
+            if (p && p.d > maxDay) maxDay = p.d;
+          });
+          if (!rows.length) {
+            return client.from(T.payments).delete()
+              .match({ year: year, month: month, member_idx: idx }).then(check);
+          }
+          return client.from(T.payments).upsert({
+            year: year,
+            month: month,
+            member_idx: idx,
+            pay_day: maxDay || null,
+            actual_amount: sum,
+            updated_at: new Date().toISOString()
+          }, { onConflict: 'year,month,member_idx' }).then(check);
+        });
+    }
+
+    function syncPayments(rows) {
+      var keys = {}, list = [];
+      (rows || []).forEach(function (r) {
+        if (r.member_idx === null || r.member_idx === undefined) return;
+        var k = r.year + '_' + r.month + '_' + r.member_idx;
+        if (keys[k]) return;
+        keys[k] = true;
+        list.push({ year: r.year, month: r.month, idx: r.member_idx });
+      });
+      return list.reduce(function (p, x) {
+        return p.then(function () { return syncPayment(x.year, x.month, x.idx); });
+      }, Promise.resolve(null));
+    }
+
+    function saveTxn(t) {
+      var no = needAdmin(); if (no) return no;
+      if (!txnsSupported) return Promise.reject(new Error('moim_transactions does not exist (supabase-migrate-v2.sql)'));
+      var row = txnRow(t);
+      return client.from(T.txns).upsert(row, { onConflict: 'id' }).then(function (r) {
+        check(r);
+        return syncPayment(row.year, row.month, row.member_idx);
+      });
+    }
+
+    function saveTxns(list) {
+      var no = needAdmin(); if (no) return no;
+      if (!txnsSupported) return Promise.reject(new Error('moim_transactions does not exist (supabase-migrate-v2.sql)'));
+      var rows = (list || []).map(txnRow);
+      if (!rows.length) return Promise.resolve(null);
+      return rows.reduce(function (p, row) {
+        return p.then(function () {
+          return client.from(T.txns).upsert(row, { onConflict: 'id' }).then(check);
+        });
+      }, Promise.resolve(null)).then(function () { return syncPayments(rows); });
+    }
+
+    function deleteTxn(t) {
+      var no = needAdmin(); if (no) return no;
+      if (!txnsSupported) return Promise.reject(new Error('moim_transactions does not exist (supabase-migrate-v2.sql)'));
+      var id = String(typeof t === 'object' && t ? t.id : t);
+      var meta = (typeof t === 'object' && t) ? t : null;
+      return client.from(T.txns).delete().eq('id', id).then(function (r) {
+        check(r);
+        if (meta && meta.memberIdx !== null && meta.memberIdx !== undefined) {
+          var p = C.parseISO(String(meta.date || '').slice(0, 10));
+          if (p) return syncPayment(p.y, p.m, Math.round(C.num(meta.memberIdx, -1)));
+        }
+        return null;
+      });
+    }
+
+    function saveTxnPatch(patch) {
+      var no = needAdmin(); if (no) return no;
+      if (!txnsSupported) return Promise.reject(new Error('moim_transactions does not exist (supabase-migrate-v2.sql)'));
+      var row = {};
+      if (patch.amount !== undefined) row.amount = Math.max(0, Math.round(C.num(patch.amount, 0)));
+      if (patch.date) {
+        var p = C.parseISO(String(patch.date).slice(0, 10));
+        if (p) { row.tx_date = patch.date; row.year = p.y; row.month = p.m; }
+      }
+      if (patch.category !== undefined) row.category = String(patch.category || '회비').slice(0, 20);
+      if (patch.description !== undefined) row.description = String(patch.description || '').slice(0, 60);
+      if (patch.memo !== undefined) row.memo = String(patch.memo || '').slice(0, 80);
+      if (patch.kind !== undefined) row.kind = patch.kind === 'out' ? 'out' : 'in';
+      if (!Object.keys(row).length) return Promise.resolve(null);
+      return client.from(T.txns).update(row).eq('id', String(patch.id)).then(check);
     }
 
     /* 카뱅 내역에서 고른 여러 건을 차례로 저장 (한 건이라도 실패하면 거기서 멈춘다) */
@@ -247,11 +431,24 @@
         var list = state.expenses || [];
         if (!list.length) return null;
         return client.from(T.expenses).insert(list.map(function (x) {
-          return {
+          var row = {
             id: String(x.id), spent_on: x.date, description: x.desc,
             amount: x.amount, method: x.method, memo: x.memo
           };
+          if (txnsSupported) {
+            var mi = (x.memberIdx === null || x.memberIdx === undefined) ? null : Math.round(C.num(x.memberIdx, -1));
+            row.member_idx = (mi !== null && mi >= 0 && mi < N) ? mi : null;
+          }
+          return row;
         })).then(check);
+      }).then(function () {
+        if (!txnsSupported) return null;
+        return client.from(T.txns).delete().gte('year', 1900).then(check);
+      }).then(function () {
+        if (!txnsSupported) return null;
+        var list = state.txns || [];
+        if (!list.length) return null;
+        return client.from(T.txns).insert(list.map(txnRow)).then(check);
       });
     }
 
@@ -300,7 +497,9 @@
     function subscribe() {
       if (channel || !client.channel) return;
       channel = client.channel('moim-dues-live');
-      [T.settings, T.members, T.payments, T.expenses].forEach(function (t) {
+      var tables = [T.settings, T.members, T.payments, T.expenses];
+      if (txnsSupported) tables = tables.concat([T.txns]);
+      tables.forEach(function (t) {
         channel = channel.on('postgres_changes', { event: '*', schema: 'public', table: t }, scheduleReload);
       });
       channel.subscribe(function (status) {
@@ -327,6 +526,13 @@
       deleteExpense: deleteExpense,
       savePayments: savePayments,
       addExpenses: addExpenses,
+      saveTxn: saveTxn,
+      saveTxns: saveTxns,
+      saveTxnPatch: saveTxnPatch,
+      deleteTxn: deleteTxn,
+      syncPayment: syncPayment,
+      txnsSupported: function () { return txnsSupported; },
+      txnsKnown: function () { return txnsKnown; },
       replaceAll: replaceAll,
       subscribe: subscribe,
       unsubscribe: unsubscribe,
@@ -348,8 +554,14 @@
         { year: 2026, month: 12, member_idx: 5, pay_day: 11, actual_amount: null }
       ],
       expenses: [
-        { id: 'demo1', spent_on: '2026-12-06', description: '송년회 고기·숯', amount: 46000, method: '계좌이체', memo: '영수증 있음' },
-        { id: 'demo2', spent_on: '2026-12-12', description: '케이크', amount: 18000, method: '카드', memo: '' }
+        { id: 'demo1', spent_on: '2026-12-06', description: '송년회 고기·숯', amount: 46000, method: '계좌이체', memo: '영수증 있음', member_idx: 1 },
+        { id: 'demo2', spent_on: '2026-12-12', description: '케이크', amount: 18000, method: '카드', memo: '', member_idx: null }
+      ],
+      txns: [
+        /* 합계가 기존 납부와 같게 맞춰 둔 여러 건 입금 예시 (잔액은 그대로) */
+        { id: 'dt1', year: 2026, month: 12, member_idx: 0, tx_date: '2026-12-03', kind: 'in', category: '회비', description: '12월 회비', amount: 20000, source: 'manual', memo: '' },
+        { id: 'dt2', year: 2026, month: 12, member_idx: 4, tx_date: '2026-12-01', kind: 'in', category: '회비', description: '12월 회비 1차', amount: 5000, source: 'manual', memo: '' },
+        { id: 'dt3', year: 2026, month: 12, member_idx: 4, tx_date: '2026-12-04', kind: 'in', category: '회비', description: '12월 회비 2차', amount: 15000, source: 'manual', memo: '' }
       ]
     };
     for (var i = 0; i < N; i++) rows.members.push({ idx: i, name: '회원 ' + (i + 1) });
@@ -376,6 +588,13 @@
       deleteExpense: readOnly,
       savePayments: readOnly,
       addExpenses: readOnly,
+      saveTxn: readOnly,
+      saveTxns: readOnly,
+      saveTxnPatch: readOnly,
+      deleteTxn: readOnly,
+      syncPayment: readOnly,
+      txnsSupported: function () { return true; },
+      txnsKnown: function () { return true; },
       replaceAll: readOnly,
       subscribe: function () {},
       unsubscribe: function () {},

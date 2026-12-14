@@ -4,20 +4,22 @@
    장부 데이터는 항상 Supabase 에서 새로 받아 온다.
    index.html · config.js 는 네트워크 우선이라 수정하면 바로 반영된다.
    ============================================================ */
-var CACHE = 'moim-dues-v3';
+var CACHE = 'moim-dues-v4';
 var ASSETS = [
   './',
   './index.html',
-  './styles.css?v=3',
+  './styles.css?v=4',
   './config.js',
-  './core.js?v=3',
-  './store.js?v=3',
-  './app.js?v=3',
+  './core.js?v=4',
+  './store.js?v=4',
+  './xlsx.js?v=4',
+  './app.js?v=4',
   './manifest.json',
   './icons/icon-192.png',
   './icons/icon-512.png',
   './icons/apple-touch-icon.png',
-  './vendor/supabase-js-2.120.0.js'
+  './vendor/supabase-js-2.120.0.js',
+  './vendor/exceljs.min.js'
 ];
 
 self.addEventListener('install', function (e) {

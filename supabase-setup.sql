@@ -7,10 +7,12 @@
 --   3) 화면 아래에 "Success" 가 뜨면 끝. 앱(config.js)에 URL·anon key 만 넣으면 동작합니다.
 --
 --  하는 일
---   · 표 4개 만들기 : 설정 / 명단 8명 / 월별 납부 / 지출
+--   · 표 5개 만들기 : 설정 / 명단 8명 / 월별 납부 / 지출 / 개인별 입출금 원장
 --   · 보안(RLS)    : 읽기는 누구나(비로그인 포함), 쓰기는 로그인한 관리자만
 --   · 실시간       : 바뀐 내용이 접속한 모든 사람 화면에 바로 반영
 --   · 초기값       : 2026년 · 12월 시작 · 회비 20,000원 · 벌금 10,000원 · 회원 1~8
+--
+--  ※ 이미 이 파일을 실행한 적이 있으면 관리자가 supabase-migrate-v2.sql 만 따로 실행하면 됩니다.
 --
 --  관리자 계정은 SQL 이 아니라 대시보드에서 만듭니다. (파일 맨 아래 안내 참고)
 -- ============================================================================
@@ -59,12 +61,31 @@ create table if not exists public.moim_expenses (
   amount      bigint not null check (amount >= 0),
   method      text   not null default '기타',
   memo        text   default '',
+  member_idx  int    check (member_idx between 0 and 7),      -- 관련 회원 (null = 모임 공통)
+  created_at  timestamptz not null default now()
+);
+
+-- 1-5. 개인별 입출금 원장 (한 사람이 한 달에 여러 번 입금·출금할 수 있다)
+create table if not exists public.moim_transactions (
+  id          text primary key,
+  year        int    not null check (year between 1900 and 2200),
+  month       int    not null check (month between 1 and 12),
+  member_idx  int    check (member_idx between 0 and 7),     -- null = 모임 공통
+  tx_date     date   not null,
+  kind        text   not null check (kind in ('in', 'out')), -- in 입금 / out 출금
+  category    text   not null default '회비',               -- 회비 · 벌금 · 환급 · 지출 · 기타
+  description text   not null default '',
+  amount      bigint not null check (amount >= 0),
+  source      text   not null default 'manual',             -- manual · kakao · legacy
+  memo        text   default '',
   created_at  timestamptz not null default now()
 );
 
 -- 목록 조회를 빠르게
 create index if not exists moim_expenses_spent_on_idx on public.moim_expenses (spent_on desc);
 create index if not exists moim_payments_year_idx     on public.moim_payments (year, month);
+create index if not exists moim_transactions_key_idx  on public.moim_transactions (year, month, member_idx);
+create index if not exists moim_transactions_date_idx on public.moim_transactions (tx_date);
 
 
 -- ============================================================================
@@ -77,6 +98,7 @@ alter table public.moim_settings enable row level security;
 alter table public.moim_members enable row level security;
 alter table public.moim_payments enable row level security;
 alter table public.moim_expenses enable row level security;
+alter table public.moim_transactions enable row level security;
 
 -- ---- moim_settings ----
 drop policy if exists moim_settings_read   on public.moim_settings;
@@ -154,12 +176,32 @@ create policy moim_expenses_update on public.moim_expenses
 create policy moim_expenses_delete on public.moim_expenses
   for delete to authenticated using (auth.role() = 'authenticated');
 
+-- ---- moim_transactions ----
+drop policy if exists moim_transactions_read   on public.moim_transactions;
+drop policy if exists moim_transactions_insert on public.moim_transactions;
+drop policy if exists moim_transactions_update on public.moim_transactions;
+drop policy if exists moim_transactions_delete on public.moim_transactions;
+
+create policy moim_transactions_read on public.moim_transactions
+  for select to anon, authenticated using (true);
+
+create policy moim_transactions_insert on public.moim_transactions
+  for insert to authenticated with check (auth.role() = 'authenticated');
+
+create policy moim_transactions_update on public.moim_transactions
+  for update to authenticated using (auth.role() = 'authenticated')
+  with check (auth.role() = 'authenticated');
+
+create policy moim_transactions_delete on public.moim_transactions
+  for delete to authenticated using (auth.role() = 'authenticated');
+
 -- 표 접근 권한 (RLS 와 별개로 필요한 기본 권한)
 grant usage on schema public to anon, authenticated;
-grant select on public.moim_settings, public.moim_members, public.moim_payments, public.moim_expenses
-  to anon, authenticated;
+grant select on public.moim_settings, public.moim_members, public.moim_payments, public.moim_expenses,
+  public.moim_transactions to anon, authenticated;
 grant insert, update, delete
-  on public.moim_settings, public.moim_members, public.moim_payments, public.moim_expenses
+  on public.moim_settings, public.moim_members, public.moim_payments, public.moim_expenses,
+     public.moim_transactions
   to authenticated;
 
 
@@ -170,6 +212,7 @@ alter table public.moim_settings replica identity full;
 alter table public.moim_members  replica identity full;
 alter table public.moim_payments replica identity full;
 alter table public.moim_expenses replica identity full;
+alter table public.moim_transactions replica identity full;
 
 do $$
 begin
@@ -181,6 +224,7 @@ begin
   begin execute 'alter publication supabase_realtime add table public.moim_members';  exception when duplicate_object then null; end;
   begin execute 'alter publication supabase_realtime add table public.moim_payments'; exception when duplicate_object then null; end;
   begin execute 'alter publication supabase_realtime add table public.moim_expenses'; exception when duplicate_object then null; end;
+  begin execute 'alter publication supabase_realtime add table public.moim_transactions'; exception when duplicate_object then null; end;
 end $$;
 
 
@@ -244,5 +288,6 @@ select
   (select count(*) from public.moim_members)  as members_rows,
   (select count(*) from public.moim_payments) as payment_rows,
   (select count(*) from public.moim_expenses) as expense_rows,
+  (select count(*) from public.moim_transactions) as transaction_rows,
   (select count(*) from pg_policies
     where schemaname = 'public' and tablename like 'moim\_%') as policy_count;

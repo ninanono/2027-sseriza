@@ -106,6 +106,7 @@
     var members = (input.members && input.members.length) ? input.members : defaultMembers();
     var payments = input.payments || {};
     var expenses = input.expenses || [];
+    var txns = input.txns || [];
 
     /* 지출을 월별로 모은다 (그 해 · 집계 시작 월 이후만) */
     var expByMonth = {};
@@ -123,6 +124,36 @@
       expCount[p.m] = (expCount[p.m] || 0) + 1;
     }
 
+    /* 개인별 입출금 원장(moim_transactions)을 (연·월·회원) 묶음으로 모은다.
+       입금이 여러 건이면 합계와 가장 늦은 입금일이 그 달 회비 정산에 들어간다. */
+    var txnIn = {};          /* 'y_m_idx' → { sum, maxDay, count, days } */
+    var txnOutByMonth = {};  /* m → { sum, count } */
+    var preStartOut = { count: 0, sum: 0 };
+    for (var tx = 0; tx < txns.length; tx++) {
+      var t = txns[tx];
+      if (!t) continue;
+      var tp = parseISO(t.date);
+      if (!tp || tp.y !== year) continue;
+      var tk = Math.max(0, Math.round(num(t.amount, 0)));
+      if (t.kind === 'out') {
+        if (tp.m < startMonth) { preStartOut.count++; preStartOut.sum += tk; preStartExp.count++; preStartExp.sum += tk; continue; }
+        var ob0 = txnOutByMonth[tp.m] || (txnOutByMonth[tp.m] = { sum: 0, count: 0 });
+        ob0.sum += tk;
+        ob0.count++;
+        continue;
+      }
+      if (tp.m < startMonth) continue;            /* 시작 전 입금은 정산에 들어가지 않는다 */
+      var ti = (t.memberIdx === null || t.memberIdx === undefined) ? -1 : Math.round(num(t.memberIdx, -1));
+      if (ti < 0 || ti >= members.length) continue; /* 모임 공통 입금은 회비 정산 대상이 아니다 */
+      var gk = payKey(year, tp.m, ti);
+      var g = txnIn[gk] || (txnIn[gk] = { sum: 0, maxDay: 0, count: 0, days: [] });
+      g.sum += tk;
+      g.count++;
+      if (tp.d > g.maxDay) g.maxDay = tp.d;
+      g.days.push(tp.d);
+    }
+    Object.keys(txnIn).forEach(function (k) { txnIn[k].days.sort(function (a, b) { return a - b; }); });
+
     var months = [];
     var carry = baseCarry;
 
@@ -134,20 +165,25 @@
 
       for (var i = 0; i < members.length; i++) {
         var pay = payments[payKey(year, m, i)] || null;
-        var day = null;
+        var payDay = null;
         if (pay && pay.d !== null && pay.d !== undefined && pay.d !== '') {
           var dd = Number(pay.d);
-          if (isFinite(dd) && dd >= 1 && dd <= 31) day = Math.round(dd);
+          if (isFinite(dd) && dd >= 1 && dd <= 31) payDay = Math.round(dd);
         }
+        /* 원장에 입금 건이 있으면 합계·가장 늦은 입금일이 이긴다 */
+        var grp = txnIn[payKey(year, m, i)] || null;
+        var derived = !!(grp && grp.count);
+        var day = derived ? grp.maxDay : payDay;
         var units = excluded ? 0 : penaltyUnits(day, elapsed);
         var penalty = units * unit;
         var total = excluded ? 0 : fee + penalty;
         var autoPaid = (day === null) ? 0 : total;
-        var actual = (day === null) ? 0
-          : ((pay && pay.a !== null && pay.a !== undefined && pay.a !== '')
-            ? Math.max(0, num(pay.a, 0))
-            : autoPaid);
-        if (excluded) actual = 0;
+        var actual;
+        if (excluded || day === null) actual = 0;
+        else if (derived) actual = Math.max(0, grp.sum);
+        else actual = (pay && pay.a !== null && pay.a !== undefined && pay.a !== '')
+          ? Math.max(0, num(pay.a, 0))
+          : autoPaid;
         var unpaid = (excluded || elapsed < 0) ? 0 : Math.max(0, total - actual);
         var feeRecv = excluded ? 0 : Math.min(actual, fee);
         var penRecv = excluded ? 0 : Math.min(penalty, Math.max(0, actual - fee));
@@ -185,11 +221,19 @@
           status: status,
           statusLabel: STATUS[status].label,
           elapsed: elapsed,
-          manualAmount: !!(pay && pay.a !== null && pay.a !== undefined && pay.a !== '')
+          manualAmount: derived || !!(pay && pay.a !== null && pay.a !== undefined && pay.a !== ''),
+          derived: derived,
+          txnCount: derived ? grp.count : 0,
+          txnSum: derived ? grp.sum : 0,
+          txnDays: derived ? grp.days.slice() : [],
+          payDay: payDay
         });
       }
 
-      var exp = expByMonth[m] || 0;
+      var expCommon = expByMonth[m] || 0;
+      var outGrp = txnOutByMonth[m] || null;
+      var expPersonal = outGrp ? outGrp.sum : 0;
+      var exp = expCommon + expPersonal;
       var carryIn = carry;
       var carryOut = carryIn + feeIn + penIn - exp;
       var state = excluded ? 'excluded' : (elapsed < 0 ? 'planned' : 'active');
@@ -202,7 +246,11 @@
         feeIn: feeIn,
         penIn: penIn,
         exp: exp,
-        expCount: expCount[m] || 0,
+        expCount: (expCount[m] || 0) + (outGrp ? outGrp.count : 0),
+        expCommon: expCommon,
+        expCommonCount: expCount[m] || 0,
+        expPersonal: expPersonal,
+        expPersonalCount: outGrp ? outGrp.count : 0,
         carryIn: carryIn,
         carryOut: carryOut,
         unpaidCount: unpaidCount,
@@ -240,6 +288,7 @@
       ref: ref,
       refYear: ref.y,
       preStartExp: preStartExp,
+      preStartOut: preStartOut,
       members: members,
       focusMonth: focusMonth,
       months: months,
@@ -387,12 +436,252 @@
     });
   }
 
+  /* ============================================================
+     개인별 입출금 원장 (월별)
+
+     buildYear 의 회비 정산 위에 moim_transactions(입출금) · moim_expenses(지출)를
+     회원·월 단위로 붙여, 화면이 그대로 그릴 수 있는 모양으로 만든다.
+     · 입금 : 그 달 그 회원의 모든 입금 건 (여러 건이면 여러 줄)
+     · 출금 : 원장에 따로 적힌 회원 출금(out) 건
+     · 지출 : 그 회원에게 붙은 지출(moim_expenses.member_idx)
+     · 모임 공통 지출도 그 달 확인용으로 함께 담는다(공통이라 개인 합계에는 안 들어간다)
+     ============================================================ */
+
+  function memberLedger(view, opts) {
+    opts = opts || {};
+    var txns = opts.txns || [];
+    var expenses = opts.expenses || [];
+    var year = view.year;
+    var n = (view.members || []).length;
+    var i;
+
+    function padIso(y, m, d) { return y + '-' + pad2(m) + '-' + pad2(d); }
+
+    var txnByKey = {};       /* '월_회원' → { in: [], out: [] } */
+    function bucket(mo, idx, make) {
+      var k = mo + '_' + idx;
+      if (!txnByKey[k] && make) txnByKey[k] = { in: [], out: [] };
+      return txnByKey[k] || null;
+    }
+
+    for (i = 0; i < txns.length; i++) {
+      var t = txns[i];
+      if (!t) continue;
+      var tp = parseISO(t.date);
+      if (!tp || tp.y !== year) continue;
+      if (t.memberIdx === null || t.memberIdx === undefined) continue;
+      var idx = Math.round(num(t.memberIdx, -1));
+      if (idx < 0 || idx >= n) continue;
+      var bk = bucket(tp.m, idx, true);
+      var item = {
+        id: String(t.id || ''),
+        date: padIso(tp.y, tp.m, tp.d), year: tp.y, month: tp.m, day: tp.d,
+        memberIdx: idx,
+        kind: t.kind === 'out' ? 'out' : 'in',
+        category: String(t.category || (t.kind === 'out' ? '지출' : '회비')),
+        description: String(t.description || ''),
+        amount: Math.max(0, Math.round(num(t.amount, 0))),
+        source: String(t.source || 'manual'),
+        memo: String(t.memo || ''),
+        synthetic: false
+      };
+      if (item.kind === 'out') bk.out.push(item); else bk.in.push(item);
+    }
+
+    var expByKey = {};       /* '월_회원' → [지출] */
+    var commonExp = {};      /* 월 → [모임 공통 지출] */
+    for (i = 0; i < expenses.length; i++) {
+      var x = expenses[i];
+      if (!x) continue;
+      var xp = parseISO(x.date);
+      if (!xp || xp.y !== year) continue;
+      var eidx = (x.memberIdx === null || x.memberIdx === undefined) ? null : Math.round(num(x.memberIdx, -1));
+      var ex = {
+        id: String(x.id || ''),
+        date: padIso(xp.y, xp.m, xp.d), month: xp.m, day: xp.d,
+        memberIdx: eidx,
+        description: String(x.desc || ''),
+        amount: Math.max(0, Math.round(num(x.amount, 0))),
+        method: String(x.method || ''),
+        memo: String(x.memo || '')
+      };
+      if (eidx !== null && eidx >= 0 && eidx < n) {
+        var ek = xp.m + '_' + eidx;
+        if (!expByKey[ek]) expByKey[ek] = [];
+        expByKey[ek].push(ex);
+      } else {
+        ex.memberIdx = null;
+        if (!commonExp[xp.m]) commonExp[xp.m] = [];
+        commonExp[xp.m].push(ex);
+      }
+    }
+
+    function byDate(a, b) {
+      if (a.date !== b.date) return a.date < b.date ? -1 : 1;
+      return String(a.id).localeCompare(String(b.id));
+    }
+
+    var out = [];
+    for (var mi = 0; mi < n; mi++) {
+      var months = [];
+      var tot = {
+        inSum: 0, outSum: 0, expSum: 0, unpaidCount: 0, unpaidSum: 0,
+        paidMonths: 0, lateMonths: 0, graceMonths: 0, partialMonths: 0,
+        unpaidMonths: 0, soonMonths: 0, plannedMonths: 0, excludedMonths: 0,
+        inCount: 0, outCount: 0, expCount: 0, billed: 0, penalty: 0, net: 0
+      };
+      for (var m = 1; m <= 12; m++) {
+        var mon = view.months[m - 1];
+        var row = mon.rows[mi];
+        var b2 = bucket(m, mi, false) || { in: [], out: [] };
+        var inList = b2.in.slice().sort(byDate);
+        var outList = b2.out.slice().sort(byDate);
+        var expList = (expByKey[m + '_' + mi] || []).slice().sort(byDate);
+        var comList = (commonExp[m] || []).slice().sort(byDate);
+
+        /* 옛 방식(월별 회비 표)으로만 적힌 입금도 한 줄로 보여 준다 */
+        if (!inList.length && row && !row.derived && row.day !== null && row.actual > 0) {
+          inList.push({
+            id: '', date: padIso(year, m, row.day), year: year, month: m, day: row.day,
+            memberIdx: mi, kind: 'in', category: '회비',
+            description: '월별 회비에 기록된 입금', amount: row.actual,
+            source: 'payment', memo: '', synthetic: true
+          });
+        }
+
+        var inSum = 0, outSum = 0, expSum = 0;
+        inList.forEach(function (t2) { inSum += t2.amount; });
+        outList.forEach(function (t2) { outSum += t2.amount; });
+        expList.forEach(function (x2) { expSum += x2.amount; });
+
+        var entry = {
+          month: m,
+          state: mon.state,
+          status: row ? row.status : (mon.state === 'excluded' ? 'excluded' : 'planned'),
+          statusLabel: row ? row.statusLabel : (mon.state === 'excluded' ? '제외' : '예정'),
+          excluded: mon.state === 'excluded',
+          planned: mon.state === 'planned',
+          fee: row ? row.fee : 0,
+          penalty: row ? row.penalty : 0,
+          total: row ? row.total : 0,
+          actual: row ? row.actual : 0,
+          unpaid: row ? row.unpaid : 0,
+          day: row ? row.day : null,
+          derived: !!(row && row.derived),
+          txnCount: row ? row.txnCount : 0,
+          inSum: inSum,
+          outSum: outSum,
+          expSum: expSum,
+          inList: inList,
+          outList: outList,
+          expList: expList,
+          commonExpenses: comList,
+          carryOut: mon.carryOut
+        };
+        months.push(entry);
+
+        if (!entry.excluded) {
+          tot.inSum += inSum;
+          tot.outSum += outSum;
+          tot.expSum += expSum;
+          tot.inCount += inList.length;
+          tot.outCount += outList.length;
+          tot.expCount += expList.length;
+          tot.billed += entry.total;
+          tot.penalty += entry.penalty;
+          if (entry.unpaid > 0) { tot.unpaidCount++; tot.unpaidSum += entry.unpaid; }
+          if (entry.status === 'ontime') tot.paidMonths++;
+          else if (entry.status === 'grace') { tot.paidMonths++; tot.graceMonths++; }
+          else if (entry.status === 'late') { tot.paidMonths++; tot.lateMonths++; }
+          else if (entry.status === 'partial') { tot.partialMonths++; tot.unpaidMonths++; }
+          else if (entry.status === 'unpaid') tot.unpaidMonths++;
+          else if (entry.status === 'unpaid_soon') { tot.unpaidMonths++; tot.soonMonths++; }
+          else if (entry.status === 'planned') tot.plannedMonths++;
+        } else {
+          tot.excludedMonths++;
+        }
+      }
+      tot.net = tot.inSum - tot.outSum - tot.expSum;
+      out.push({ index: mi, name: (view.members || [])[mi], months: months, totals: tot });
+    }
+    return { year: year, startMonth: view.startMonth, members: out };
+  }
+
+  /* ---------- 같은 달 여러 건 입금을 함께 고치는 도구 ----------
+     월별 회비 탭에서 입금일·입금액을 바꾸면 원장의 입금 건도 함께 맞춘다. */
+
+  function depositList(list) {
+    return (list || []).filter(function (t) { return t && t.kind !== 'out' && !t.synthetic; });
+  }
+
+  /* 입금일을 옮긴다: 가장 늦은 건의 날짜를 target 으로, 나머지는 같은 간격만큼 함께 */
+  function shiftDeposits(list, targetDay, year, month) {
+    var items = depositList(list).slice().sort(function (a, b) {
+      if (a.date !== b.date) return a.date < b.date ? -1 : 1;
+      return String(a.id).localeCompare(String(b.id));
+    });
+    var out = [];
+    if (!items.length) return out;
+    var dim = daysInMonth(year || 2000, month || 1);
+    var curMax = 0;
+    items.forEach(function (t) { var p = parseISO(t.date); if (p && p.d > curMax) curMax = p.d; });
+    var target = Math.round(num(targetDay, 0));
+    if (!(target >= 1)) return out;
+    if (target > dim) target = dim;
+    var delta = target - curMax;
+    items.forEach(function (t) {
+      var p = parseISO(t.date);
+      if (!p) return;
+      var nd = Math.min(dim, Math.max(1, p.d + delta));
+      if (nd === p.d) return;
+      out.push({ id: String(t.id || ''), date: year + '-' + pad2(month) + '-' + pad2(nd), day: nd });
+    });
+    return out;
+  }
+
+  /* 입금 합계를 target 에 맞춘다 (가장 늦은 건부터 늘리고, 줄일 때는 늦은 건부터 깎아 지운다) */
+  function setDepositTotal(list, target) {
+    var items = depositList(list).slice().sort(function (a, b) {
+      if (a.date !== b.date) return a.date < b.date ? -1 : 1;
+      return String(a.id).localeCompare(String(b.id));
+    });
+    var out = { updates: [], deletes: [], total: 0, truncated: false };
+    if (!items.length) return out;
+    var want = Math.max(0, Math.round(num(target, 0)));
+    var sum = 0;
+    items.forEach(function (t) { sum += Math.max(0, Math.round(num(t.amount, 0))); });
+    var diff = want - sum;
+    var left = 0;
+    if (diff > 0) {
+      var last = items[items.length - 1];
+      out.updates.push({ id: String(last.id || ''), amount: Math.round(num(last.amount, 0)) + diff });
+    } else if (diff < 0) {
+      var need = -diff;
+      for (var i = items.length - 1; i >= 0 && need > 0; i--) {
+        var cur = Math.max(0, Math.round(num(items[i].amount, 0)));
+        var cut = Math.min(cur, need);
+        need -= cut;
+        var rest = cur - cut;
+        if (rest <= 0) out.deletes.push(String(items[i].id || ''));
+        else out.updates.push({ id: String(items[i].id || ''), amount: rest });
+      }
+      left = need;
+    }
+    out.truncated = left > 0;
+    out.total = want - left;
+    return out;
+  }
+
+  function newTxnId() {
+    return 't' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  }
+
   /* ---------- 백업 ---------- */
 
-  function backupObject(settings, members, payments, expenses, savedAt) {
+  function backupObject(settings, members, payments, expenses, savedAt, txns) {
     return {
       app: 'moim-dues',
-      version: 1,
+      version: 2,
       savedAt: savedAt || new Date().toISOString(),
       settings: {
         year: settings.year,
@@ -404,7 +693,16 @@
       },
       members: members.slice(),
       payments: payments,
-      expenses: expenses.slice()
+      expenses: expenses.slice(),
+      transactions: (txns || []).map(function (t) {
+        return {
+          id: String(t.id || ''), date: String(t.date || ''), year: t.year, month: t.month,
+          memberIdx: (t.memberIdx === null || t.memberIdx === undefined) ? null : t.memberIdx,
+          kind: t.kind === 'out' ? 'out' : 'in', category: String(t.category || ''),
+          description: String(t.description || ''), amount: t.amount,
+          source: String(t.source || 'manual'), memo: String(t.memo || '')
+        };
+      })
     };
   }
 
@@ -424,7 +722,8 @@
       },
       members: [],
       payments: {},
-      expenses: []
+      expenses: [],
+      txns: []
     };
     if (!isFinite(out.settings.year) || out.settings.year < 1900) out.settings.year = (new Date()).getFullYear();
     var ms = Array.isArray(obj.members) ? obj.members : [];
@@ -449,7 +748,25 @@
         desc: String(x.desc || ''),
         amount: Math.max(0, num(x.amount, 0)),
         method: String(x.method || '기타'),
-        memo: String(x.memo || '')
+        memo: String(x.memo || ''),
+        memberIdx: (x.memberIdx === null || x.memberIdx === undefined) ? null : Math.round(num(x.memberIdx, -1))
+      });
+    });
+    var ts = Array.isArray(obj.transactions) ? obj.transactions : [];
+    ts.forEach(function (t, n2) {
+      var p = parseISO(t.date);
+      if (!p) return;
+      var idx = (t.memberIdx === null || t.memberIdx === undefined) ? null : Math.round(num(t.memberIdx, -1));
+      if (idx !== null && (idx < 0 || idx >= 8)) idx = null;
+      out.txns.push({
+        id: String(t.id || ('impt' + n2 + Date.now())),
+        date: t.date, year: p.y, month: p.m, memberIdx: idx,
+        kind: t.kind === 'out' ? 'out' : 'in',
+        category: String(t.category || (t.kind === 'out' ? '지출' : '회비')),
+        description: String(t.description || ''),
+        amount: Math.max(0, num(t.amount, 0)),
+        source: String(t.source || 'manual'),
+        memo: String(t.memo || '')
       });
     });
     return out;
@@ -826,12 +1143,42 @@
     item.beforeStart = item.month >= 1 && item.month < startMonth;
     var dup = false;
     if (item.memberIdx !== null && item.memberIdx !== undefined && item.memberIdx >= 0) {
-      var cur = (opts.payments || {})[payKey(item.year, item.month, item.memberIdx)];
-      dup = !!(cur && ((cur.d !== null && cur.d !== undefined && cur.d !== '') ||
-                       (cur.a !== null && cur.a !== undefined && cur.a !== '')));
+      if (opts.txnMode) {
+        /* 원장(moim_transactions) 방식: 같은 날짜·회원·금액 건이 이미 있을 때만 중복 */
+        var tk = String(item.date || '') + '|' + Math.round(num(item.memberIdx, 0)) + '|' + amount;
+        dup = !!(opts.txnIndex && opts.txnIndex[tk]);
+        if (!dup) {
+          var legacy = (opts.payments || {})[payKey(item.year, item.month, item.memberIdx)];
+          if (legacy && legacy.d !== null && legacy.d !== undefined && legacy.d !== '') {
+            var ld = Math.round(num(legacy.d, 0));
+            var la = (legacy.a === null || legacy.a === undefined || legacy.a === '')
+              ? kakaoDueTotal(opts, ld) : Math.round(num(legacy.a, 0));
+            if (ld === day && la === amount) dup = true;
+          }
+        }
+      } else {
+        var cur = (opts.payments || {})[payKey(item.year, item.month, item.memberIdx)];
+        dup = !!(cur && ((cur.d !== null && cur.d !== undefined && cur.d !== '') ||
+                         (cur.a !== null && cur.a !== undefined && cur.a !== '')));
+      }
     }
     item.duplicate = dup;
     return item;
+  }
+
+  /* 원장에 이미 있는 입금 건을 빠르게 찾기 위한 색인 (날짜|회원|금액) */
+  function txnIndex(txns) {
+    var out = {};
+    (txns || []).forEach(function (t) {
+      if (!t || t.kind === 'out') return;
+      if (t.memberIdx === null || t.memberIdx === undefined) return;
+      var p = parseISO(t.date);
+      if (!p) return;
+      var k = p.y + '-' + pad2(p.m) + '-' + pad2(p.d) + '|' + Math.round(num(t.memberIdx, -1)) +
+        '|' + Math.max(0, Math.round(num(t.amount, 0)));
+      out[k] = true;
+    });
+    return out;
   }
 
   /* 이미 장부에 있는 같은 날짜·같은 금액 지출인가 */
@@ -844,6 +1191,17 @@
     return false;
   }
 
+  /* 원장에 이미 있는 같은 날짜·금액 출금인가 */
+  function kakaoOutDupe(date, amount, txns) {
+    var amt = Math.round(num(amount, 0));
+    for (var i = 0; i < (txns || []).length; i++) {
+      var t = txns[i] || {};
+      if (t.kind !== 'out') continue;
+      if (String(t.date || '').slice(0, 10) === date && Math.round(num(t.amount, 0)) === amt) return true;
+    }
+    return false;
+  }
+
   /* 파싱 결과 → 화면 미리보기 · 반영 후보 목록 */
   function kakaoPlan(parsed, opts) {
     opts = opts || {};
@@ -852,8 +1210,10 @@
     var today = parseISO(opts.today) || parseISO(todayISO());
     var todayIso = today.y + '-' + pad2(today.m) + '-' + pad2(today.d);
     var items = [], skipped = [];
-    var seen = {};
+    var seen = {};                 /* 옛 방식: 같은 사람 같은 달 한 건만 */
+    var seenKey = {};              /* 원장 방식: 같은 날짜·회원·금액 */
     var seenExp = {};
+    var useTxn = !!opts.txnMode;
 
     for (var n = 0; n < rows.length; n++) {
       var r = rows[n];
@@ -868,15 +1228,18 @@
 
       if (dir === 'out') {
         var ekey = dateIso + '|' + amount;
-        var edup = kakaoExpenseDupe(dateIso, amount, opts.expenses);
+        var eidx = kakaoMatchMember(r.desc, members);
+        var edup = kakaoExpenseDupe(dateIso, amount, opts.expenses) ||
+          (useTxn ? kakaoOutDupe(dateIso, amount, opts.txns) : false);
         var srcMemo = (parsed && parsed.format === 'ocr') ? '카뱅 캐프' : '카뱅 내역';
-        var item = {
+        var eitem = {
           kind: 'expense', k: items.length, checked: !edup && !seenExp[ekey], date: dateIso,
           desc: r.desc || '카뱅 출금', amount: amount, method: '계좌이체',
-          memo: srcMemo, raw: r.raw, duplicate: edup, sameBatch: !!seenExp[ekey]
+          memo: srcMemo, raw: r.raw, duplicate: edup, sameBatch: !!seenExp[ekey],
+          memberIdx: eidx, midx: eidx
         };
         seenExp[ekey] = true;
-        items.push(item);
+        items.push(eitem);
         continue;
       }
 
@@ -889,11 +1252,20 @@
         guessed: dir !== 'in', noDate: !r.hasDate
       };
       kakaoRecalc(item, opts);
-      item.checked = idx !== null && !item.duplicate && !item.beforeStart && !item.noDate;
-      if (idx !== null) {
-        var key = payKey(y, mo, idx);
-        if (seen[key]) { item.sameMonth = true; item.checked = false; }
-        seen[key] = true;
+
+      if (useTxn) {
+        /* 원장 방식: 같은 달에 여러 번 입금해도 날짜·금액이 다르면 각각 반영 */
+        var bkey = dateIso + '|' + (idx === null ? 'x' : idx) + '|' + amount;
+        if (idx !== null && seenKey[bkey]) { item.sameBatch = true; item.checked = false; }
+        else item.checked = idx !== null && !item.duplicate && !item.beforeStart && !item.noDate;
+        seenKey[bkey] = true;
+      } else {
+        item.checked = idx !== null && !item.duplicate && !item.beforeStart && !item.noDate;
+        if (idx !== null) {
+          var key = payKey(y, mo, idx);
+          if (seen[key]) { item.sameMonth = true; item.checked = false; }
+          seen[key] = true;
+        }
       }
       items.push(item);
     }
@@ -913,6 +1285,31 @@
     return {
       year: year, month: month, memberIdx: Math.round(num(item.memberIdx, 0)),
       pay: { d: day, a: amount === expected ? null : amount }
+    };
+  }
+
+  /* 후보 → 원장(moim_transactions)에 넣을 입금 한 건 */
+  function kakaoTxnPatch(item, id) {
+    if (!item || item.kind !== 'payment') return null;
+    if (item.memberIdx === null || item.memberIdx === undefined || item.memberIdx < 0) return null;
+    var month = Math.round(num(item.month, 0));
+    var year = Math.round(num(item.year, 0));
+    var day = Math.round(num(item.day, 0));
+    if (!(month >= 1 && month <= 12) || !(year >= 1900) || !(day >= 1 && day <= 31)) return null;
+    var amount = Math.round(num(item.amount, 0));
+    if (!(amount > 0)) return null;
+    return {
+      id: String(id || newTxnId()),
+      year: year,
+      month: month,
+      memberIdx: Math.round(num(item.memberIdx, 0)),
+      date: year + '-' + pad2(month) + '-' + pad2(day),
+      kind: 'in',
+      category: '회비',
+      description: String(item.desc || '카뱅 입금').slice(0, 60),
+      amount: amount,
+      source: 'kakao',
+      memo: item.time ? String(item.time).slice(0, 10) : ''
     };
   }
 
@@ -1217,6 +1614,10 @@
     kakaoRecalc: kakaoRecalc,
     kakaoPlan: kakaoPlan,
     kakaoItemPatch: kakaoItemPatch,
+    kakaoTxnPatch: kakaoTxnPatch,
+    kakaoExpenseDupe: kakaoExpenseDupe,
+    kakaoOutDupe: kakaoOutDupe,
+    txnIndex: txnIndex,
     kakaoSummary: kakaoSummary,
     kakaoRawMessage: kakaoRawMessage,
     pad2: pad2,
@@ -1227,6 +1628,11 @@
     penaltyUnits: penaltyUnits,
     payKey: payKey,
     buildYear: buildYear,
+    memberLedger: memberLedger,
+    shiftDeposits: shiftDeposits,
+    setDepositTotal: setDepositTotal,
+    depositList: depositList,
+    newTxnId: newTxnId,
     buildNotice: buildNotice,
     fmtDateKorean: fmtDateKorean,
     summaryCsv: summaryCsv,

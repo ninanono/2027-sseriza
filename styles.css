@@ -448,6 +448,67 @@ p.set-note.ro-note { padding: 0 13px 12px; color: var(--ink3); }
 body.modal-open { overflow: hidden; }
 
 /* ============================================================
+   개인별 내역 탭 · 엑셀 내보내기
+   ============================================================ */
+
+/* 탭이 4개가 되어도 390px 폭에서 줄바꿈 없이 들어간다 */
+.seg button { font-size: 12.5px; padding: 9px 2px; letter-spacing: -.01em; }
+@media (min-width: 420px) { .seg button { font-size: 13px; } }
+
+.msec { margin-top: 8px; padding: 11px 12px; }
+.msec-h { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.msec-h .mm { font-size: 14px; font-weight: 700; }
+.msec-line { margin-top: 4px; font-size: 11.5px; color: var(--ink2); font-family: var(--mono); line-height: 1.55; }
+.msec-line .short { color: var(--un); }
+.msec-sub {
+  margin-top: 9px; padding-top: 7px; border-top: 1px dashed var(--line);
+  font-size: 10.5px; font-weight: 700; color: var(--ink3); letter-spacing: .02em;
+}
+.trow {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 3px 7px;
+  margin-top: 6px; font-size: 12.5px; line-height: 1.45;
+}
+.trow .td { flex: 0 0 38px; font-family: var(--mono); font-size: 11.5px; color: var(--ink2); white-space: nowrap; }
+.trow .tk {
+  flex: 0 0 auto; font-size: 10.5px; font-weight: 700; color: var(--ink3);
+  background: var(--line2); border-radius: 5px; padding: 1px 5px; white-space: nowrap;
+}
+.trow .tn { flex: 1 1 96px; min-width: 0; overflow-wrap: anywhere; }
+.trow .amt { flex: 0 0 auto; margin-left: auto; font-family: var(--mono); font-weight: 700; white-space: nowrap; }
+.trow .amt.in { color: var(--ok); }
+.trow .amt.out { color: var(--stamp); }
+.trow .tacts { flex: 0 0 auto; display: flex; gap: 4px; }
+.trow.confirm {
+  display: flex; flex-wrap: wrap; gap: 7px; align-items: center;
+  padding: 8px 10px; border-radius: 9px; background: var(--un-bg);
+  border: 1px solid var(--un-bd); color: var(--un); font-size: 12px;
+}
+.tnone { font-size: 11.5px; color: var(--ink3); margin-top: 6px; }
+.chips button.dim { opacity: .42; }
+
+/* 회원 8명 칩은 좌우 스크롤 대신 두 줄로 모두 보이게 */
+#memChips { flex-wrap: wrap; overflow: visible; padding-bottom: 4px; }
+
+/* 입출금 직접 추가 */
+.txn-form { margin-top: 8px; }
+.tf-title { font-size: 13px; font-weight: 700; color: var(--ink2); margin-bottom: 8px; }
+.tf-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.tf-grid .wide { grid-column: 1 / -1; }
+@media (min-width: 760px) {
+  .tf-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .tf-grid .wide { grid-column: span 2; }
+}
+.txn-form .hint { font-size: 11.5px; color: var(--ink2); margin: 8px 0; line-height: 1.5; }
+.kf2col { grid-template-columns: minmax(0, 1fr) !important; }
+.kf2col select { max-width: 100%; }
+
+/* 엑셀 내보내기 버튼 줄 */
+.xl-row { display: flex; align-items: flex-start; gap: 8px; flex-wrap: wrap; margin: 8px 0 2px; }
+.xl-note { font-size: 11px; color: var(--ink3); line-height: 1.45; min-width: 0; flex: 1 1 100%; }
+@media (min-width: 760px) { .xl-note { flex: 1 1 160px; } }
+
+
+/* ============================================================
    카뱅 내역 불러오기 (관리자 전용)
    ============================================================ */
 

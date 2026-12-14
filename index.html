@@ -15,7 +15,7 @@
 <link rel="manifest" href="manifest.json">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
-<link rel="stylesheet" href="styles.css?v=3">
+<link rel="stylesheet" href="styles.css?v=4">
 </head>
 <body>
 <div class="app">
@@ -50,11 +50,18 @@
     <button class="btn sm primary" type="button" data-act="login">관리자 로그인</button>
   </div>
 
+  <div class="banner warn" id="migBanner" hidden>
+    <p class="bhead">개인별 입출금 표가 아직 없어요</p>
+    <p id="migBody" style="margin:0">Supabase → SQL Editor 에서 <code>supabase-migrate-v2.sql</code> 을 한 번 실행하면
+      한 사람이 한 달에 여러 번 입금한 내역과 관련 회원 지출이 켜집니다. 그전에도 장부는 지금처럼 동작합니다.</p>
+  </div>
+
   <nav class="tabs" aria-label="화면 선택">
     <div class="seg">
       <button type="button" data-tab="summary" class="on">요약</button>
       <button type="button" data-tab="monthly">월별 회비</button>
       <button type="button" data-tab="expenses">지출</button>
+      <button type="button" data-tab="member">개인별 내역</button>
     </div>
   </nav>
 
@@ -104,6 +111,11 @@
         <div class="hk">현재 잔액</div>
         <div class="hv"><span id="balanceNum">0</span><span class="u">원</span></div>
         <div class="hs" id="balanceSub"></div>
+      </div>
+
+      <div class="xl-row">
+        <button class="btn sm primary" type="button" data-act="xlsx">📊 엑셀(.xlsx)로 내려받기</button>
+        <span class="xl-note">이 장부 전체(요약·월별 회비·지출·개인별 내역)를 서식과 수식이 걸린 엑셀 한 파일로 받아요. 누구나 받을 수 있어요.</span>
       </div>
 
       <div class="stats" id="stats"></div>
@@ -223,6 +235,7 @@
             <option value="현금">현금</option>
             <option value="기타">기타</option>
           </select></label>
+          <label class="f"><span>관련 회원</span><select id="expMember"></select></label>
           <label class="f"><span>비고·영수증</span><input type="text" id="expMemo" maxlength="40" placeholder="선택"></label>
           <div class="full row">
             <button class="btn primary" type="submit" id="btnExpSave">추가하기</button>
@@ -239,6 +252,58 @@
         <div class="note warn" id="expNote" hidden></div>
         <div class="card" id="expList" style="margin-top:9px"></div>
       </div>
+    </section>
+
+    <!-- ===== 개인별 내역 ===== -->
+    <section id="pane-member" hidden>
+      <div class="kakao-top" id="memBar" hidden>
+        <button class="btn sm primary" type="button" id="btnKakaoMem" data-act="kakaoOpen" data-from="member">📷 사진·텍스트로 불러오기</button>
+        <button class="btn sm" type="button" id="btnTxnAdd" data-act="txnAdd">+ 입출금 직접 추가</button>
+        <span class="kakao-top-note">카뱅 캡처 사진·붙여넣은 글·CSV 로도 이 회원 내역을 채울 수 있어요.</span>
+      </div>
+      <div class="note ro-note" id="memLockNote">🔒 입출금 추가·수정·삭제는 관리자만 할 수 있어요. 위쪽 <b>관리자 로그인</b> 후 이용해 주세요.</div>
+
+      <div class="chips" id="memChips" aria-label="회원 선택"></div>
+
+      <div class="card pad txn-form" id="txnFormCard" hidden>
+        <form id="txnForm" novalidate>
+          <div class="tf-title" id="txnFormTitle">입출금 직접 추가</div>
+          <div class="tf-grid">
+            <label class="f"><span>회원</span><select id="txnMember"></select></label>
+            <label class="f"><span>날짜</span><input type="date" id="txnDate"></label>
+            <label class="f"><span>구분</span><select id="txnKind">
+              <option value="in">입금</option>
+              <option value="out">출금</option>
+            </select></label>
+            <label class="f"><span>항목</span><select id="txnCat">
+              <option value="회비">회비</option>
+              <option value="벌금">벌금</option>
+              <option value="환급">환급</option>
+              <option value="지출">지출</option>
+              <option value="기타">기타</option>
+            </select></label>
+            <label class="f wide"><span>설명</span><input type="text" id="txnDesc" maxlength="40" placeholder="예: 12월 회비"></label>
+            <label class="f"><span>금액</span><input type="number" id="txnAmount" inputmode="numeric" min="0" step="1000" placeholder="0"></label>
+            <label class="f"><span>메모</span><input type="text" id="txnMemo" maxlength="40" placeholder="선택"></label>
+          </div>
+          <p class="hint" id="txnHint">입금은 그 달 회비 정산에 바로 반영되고, 출금은 지출로 기록돼요.</p>
+          <div class="row">
+            <button class="btn primary" type="submit" id="btnTxnSave">저장</button>
+            <button class="btn" type="button" id="btnTxnCancel">취소</button>
+          </div>
+        </form>
+      </div>
+
+      <div class="chips" id="memMonthChips" aria-label="월 선택"></div>
+      <div class="chips" id="memKindChips" aria-label="구분 선택"></div>
+
+      <div class="stats" id="memStats"></div>
+
+      <div class="sec">
+        <div class="sec-h"><h2 id="memMonthsTitle">월별 내역</h2><span class="r" id="memMonthsRight"></span></div>
+        <div id="memMonthsBox"></div>
+      </div>
+      <div class="note" id="memEmpty" hidden></div>
     </section>
 
   </main>
@@ -267,9 +332,11 @@
 <noscript><div class="note warn" style="margin:20px">이 장부는 자바스크립트가 필요해요. 브라우저 설정에서 자바스크립트를 켜 주세요.</div></noscript>
 
 <script src="vendor/supabase-js-2.120.0.js"></script>
+<script src="vendor/exceljs.min.js"></script>
 <script src="config.js"></script>
-<script src="core.js?v=3"></script>
-<script src="store.js?v=3"></script>
-<script src="app.js?v=3"></script>
+<script src="core.js?v=4"></script>
+<script src="store.js?v=4"></script>
+<script src="xlsx.js?v=4"></script>
+<script src="app.js?v=4"></script>
 </body>
 </html>
