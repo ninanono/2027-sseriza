@@ -98,6 +98,38 @@ body {
   padding: 7px 11px; cursor: pointer; white-space: nowrap;
 }
 
+/* ---------- 연도 선택 바 (모든 탭 공통) ---------- */
+.yearbar {
+  display: flex; align-items: center; gap: 5px; margin: 0 0 4px;
+  padding: 6px 7px; background: var(--card); border: 1px solid var(--line);
+  border-radius: 12px; min-width: 0;
+}
+.yearbar .ychips { flex: 1 1 auto; padding: 0; gap: 5px; scroll-behavior: smooth; }
+.yearbar .ychips button {
+  padding: 6px 9px; font-size: 12.5px; border-radius: 8px; white-space: nowrap;
+}
+.yearbar .ychips button .mk {
+  font-size: 9px; font-weight: 700; opacity: .72; margin-left: 3px;
+  letter-spacing: .02em;
+}
+.yearbar .ychips button.on .mk { opacity: .9; }
+.yearbar .ynav {
+  flex: 0 0 auto; font: inherit; font-size: 16px; line-height: 1; font-weight: 700;
+  color: var(--ink2); background: var(--field); border: 1px solid var(--line);
+  border-radius: 8px; width: 30px; height: 30px; padding: 0 0 2px; cursor: pointer;
+}
+.yearbar .ynav:disabled { opacity: .4; }
+.yearbar .yadd {
+  flex: 0 0 auto; font: inherit; font-size: 11.5px; font-weight: 700; white-space: nowrap;
+  color: var(--brand); background: transparent; border: 1px solid var(--line);
+  border-radius: 8px; padding: 6px 8px; cursor: pointer;
+}
+.yearbar .yadd:disabled { opacity: .45; }
+@media (min-width: 760px) {
+  .yearbar { gap: 7px; padding: 7px 9px; }
+  .yearbar .ychips button { font-size: 13px; padding: 7px 12px; }
+}
+
 /* ---------- 탭 ---------- */
 .tabs { position: sticky; top: 0; z-index: 15; padding: 10px 0 8px; background: var(--bg); }
 .seg { display: flex; gap: 3px; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 3px; }
@@ -296,6 +328,15 @@ details.box[open] > summary { border-bottom: 1px solid var(--line2); }
 .set-note { font-size: 11.5px; color: var(--ink2); line-height: 1.5; padding: 0 13px 12px; margin: 0; }
 .names { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; padding: 0 13px 13px; }
 @media (min-width: 760px) { .names { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+.names .nrow .dwrap { gap: 4px; }
+.names .ndel {
+  flex: 0 0 auto; width: 30px; font-size: 15px; line-height: 1; padding: 0 0 1px;
+  color: var(--un); border-color: var(--line);
+}
+.names .ndel:disabled { color: var(--ink3); }
+.nadd { padding: 0 13px 10px; align-items: center; gap: 8px; }
+.nadd-note { font-size: 11px; color: var(--ink3); line-height: 1.45; }
+#memDelConfirm { margin: 0 13px 13px; }
 .data-row { padding: 0 13px 13px; display: flex; flex-wrap: wrap; gap: 7px; }
 .data-note { padding: 0 13px 12px; margin: 0; font-size: 11.5px; color: var(--ink3); line-height: 1.5; }
 
@@ -486,7 +527,7 @@ body.modal-open { overflow: hidden; }
 .tnone { font-size: 11.5px; color: var(--ink3); margin-top: 6px; }
 .chips button.dim { opacity: .42; }
 
-/* 회원 8명 칩은 좌우 스크롤 대신 두 줄로 모두 보이게 */
+/* 회원 칩은 좌우 스크롤 대신 여러 줄로 모두 보이게 */
 #memChips { flex-wrap: wrap; overflow: visible; padding-bottom: 4px; }
 
 /* 입출금 직접 추가 */

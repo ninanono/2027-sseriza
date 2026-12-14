@@ -305,6 +305,98 @@
     return a;
   }
 
+  /* ============================================================
+     연도 구분 · 연도별 보기
+
+     장부는 기준 연도(input.year)부터 이어진다. 보기 연도(viewYear)가
+     기준 연도보다 뒤면 해마다 12월 말 잔액을 다음 해 기초 이월로 넘겨
+     연쇄로 계산하고, 앞이면 그 해 기록만 따로 본다.
+     모두 저장소와 무관한 순수 함수다.
+     ============================================================ */
+
+  var YEAR_MIN = 1900;
+  var YEAR_MAX = 2200;
+  var YEAR_SPAN_MAX = 60;      /* 연쇄 계산 안전 한도 (이보다 멀면 그 해까지만) */
+
+  function okYear(y) {
+    y = parseInt(y, 10);
+    return (isFinite(y) && y >= YEAR_MIN && y <= YEAR_MAX) ? y : null;
+  }
+
+  /* 화면에 칩으로 보여 줄 연도 목록 (중복 없이 오름차순)
+     · 기준 연도 · 추가한 연도 · 보기 연도 · 오늘 연도 · 기준 연도 + 1
+     · 납부/지출/입출금 원장에 실제로 기록이 있는 해 */
+  function collectYears(input) {
+    input = input || {};
+    var seen = {};
+    function add(y) { var v = okYear(y); if (v !== null) seen[v] = true; }
+
+    add(input.year);
+    add(input.viewYear);
+    (input.extraYears || []).forEach(add);
+    (input.years || []).forEach(add);
+    var ty = parseInt(String(input.today || todayISO()).slice(0, 4), 10);
+    add(ty);
+    var base = okYear(input.year);
+    add(base === null ? null : base + 1);
+
+    Object.keys(input.payments || {}).forEach(function (k) {
+      var m = /^(\d{4})_/.exec(String(k));
+      if (m) add(+m[1]);
+    });
+    (input.expenses || []).forEach(function (x) {
+      var p = parseISO(x && x.date);
+      if (p) add(p.y);
+    });
+    (input.txns || []).forEach(function (t) {
+      var p = parseISO(t && t.date);
+      if (p) add(p.y);
+    });
+
+    return Object.keys(seen).map(Number).sort(function (a, b) { return a - b; });
+  }
+
+  /* 보기 연도의 장부를 만든다 (기준 연도 → 보기 연도 연쇄 이월) */
+  function buildYearForView(input, viewYear) {
+    input = input || {};
+    var base = okYear(input.year);
+    if (base === null) base = (new Date()).getFullYear();
+    var target = okYear(viewYear);
+    if (target === null) target = base;
+
+    if (target === base) return buildYear(input);
+
+    /* 기준 연도보다 앞: 그 해 기록만 (기초 이월 0) */
+    if (target < base) {
+      return buildYear(assign({}, input, { year: target, startMonth: 1, baseCarry: 0 }));
+    }
+
+    /* 기준 연도보다 뒤: 해마다 12월 말 잔액을 다음 해로 넘긴다 */
+    var carry = num(input.baseCarry, 0);
+    var view = null;
+    var guard = 0;
+    for (var y = base; y <= target && guard < YEAR_SPAN_MAX; y++) {
+      view = buildYear(assign({}, input, {
+        year: y,
+        startMonth: y === base ? clampMonth(input.startMonth, 1) : 1,
+        baseCarry: carry
+      }));
+      carry = view.yearEnd;
+      guard++;
+    }
+    return view || buildYear(input);
+  }
+
+  /* 오래된 브라우저에서도 도는 작은 Object.assign */
+  function assign(target) {
+    for (var i = 1; i < arguments.length; i++) {
+      var src = arguments[i];
+      if (!src) continue;
+      for (var k in src) { if (Object.prototype.hasOwnProperty.call(src, k)) target[k] = src[k]; }
+    }
+    return target;
+  }
+
   /* ---------- 단톡방 공지 문구 ---------- */
 
   function buildNotice(view, m) {
@@ -1795,6 +1887,8 @@
     penaltyUnits: penaltyUnits,
     payKey: payKey,
     buildYear: buildYear,
+    buildYearForView: buildYearForView,
+    collectYears: collectYears,
     memberLedger: memberLedger,
     shiftDeposits: shiftDeposits,
     setDepositTotal: setDepositTotal,

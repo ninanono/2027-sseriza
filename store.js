@@ -7,7 +7,17 @@
   'use strict';
 
   var C = root.MoimCore;
-  var N = 8;
+  var MAX_MEMBERS = 60;
+
+  /* 인원 제한(0~7)이나 v4 마이그레이션 미적용을 알아보기 쉬운 말로 */
+  function memberLimitMessage(e) {
+    var m = String((e && (e.message || e.error_description || e.error)) || e || '');
+    var code = String((e && (e.code || e.status)) || '');
+    if (/between 0 and 7|idx_check|member_idx_check/i.test(m) || code === '23514') {
+      return '인원을 8명 넘게 늘리려면 Supabase에 v4 설정이 필요해요. SQL Editor에서 supabase-migrate-v4-members.sql 을 한 번 실행해 주세요.';
+    }
+    return null;
+  }
 
   var T = {
     settings: 'moim_settings',
@@ -99,10 +109,18 @@
     };
 
     var members = [];
-    for (var i = 0; i < N; i++) members.push('회원 ' + (i + 1));
-    (rows.members || []).forEach(function (m) {
+    var memberRows = (rows.members || []);
+    var maxIdx = -1;
+    memberRows.forEach(function (m) {
       var idx = Math.round(C.num(m.idx, -1));
-      if (idx < 0 || idx >= N) return;
+      if (idx > maxIdx) maxIdx = idx;
+    });
+    /* 명단 수는 DB에 있는 사람 수를 그대로 따른다 (비어 있으면 8명 샘플 명단) */
+    var count = memberRows.length ? Math.max(1, maxIdx + 1) : 8;
+    for (var i = 0; i < count; i++) members.push('회원 ' + (i + 1));
+    memberRows.forEach(function (m) {
+      var idx = Math.round(C.num(m.idx, -1));
+      if (idx < 0) return;
       var nm = String(m.name == null ? '' : m.name).trim();
       if (nm) members[idx] = nm;
     });
@@ -112,7 +130,7 @@
       var y = Math.round(C.num(p.year, 0));
       var mo = Math.round(C.num(p.month, 0));
       var idx = Math.round(C.num(p.member_idx, -1));
-      if (y < 1900 || mo < 1 || mo > 12 || idx < 0 || idx >= N) return;
+      if (y < 1900 || mo < 1 || mo > 12 || idx < 0) return;
       var d = (p.pay_day === null || p.pay_day === undefined) ? null : Math.round(C.num(p.pay_day, 0));
       if (d !== null && (d < 1 || d > 31)) d = null;
       var a = (p.actual_amount === null || p.actual_amount === undefined) ? null : Math.max(0, C.num(p.actual_amount, 0));
@@ -122,7 +140,7 @@
 
     var expenses = (rows.expenses || []).map(function (x) {
       var mi = (x.member_idx === null || x.member_idx === undefined) ? null : Math.round(C.num(x.member_idx, -1));
-      if (mi !== null && (mi < 0 || mi >= N)) mi = null;
+      if (mi !== null && mi < 0) mi = null;
       return {
         id: String(x.id == null ? '' : x.id),
         date: String(x.spent_on || '').slice(0, 10),
@@ -138,7 +156,7 @@
       var p = C.parseISO(String(t.tx_date || '').slice(0, 10));
       if (!p) return null;
       var idx = (t.member_idx === null || t.member_idx === undefined) ? null : Math.round(C.num(t.member_idx, -1));
-      if (idx !== null && (idx < 0 || idx >= N)) idx = null;
+      if (idx !== null && idx < 0) idx = null;
       return {
         id: String(t.id == null ? '' : t.id),
         date: String(t.tx_date).slice(0, 10),
@@ -243,7 +261,69 @@
         idx: idx,
         name: nm || ('회원 ' + (idx + 1)),
         updated_at: new Date().toISOString()
-      }, { onConflict: 'idx' }).then(check);
+      }, { onConflict: 'idx' }).then(function (r) {
+        if (r && r.error) {
+          var msg = memberLimitMessage(r.error);
+          throw new Error(msg || errText(r.error));
+        }
+        return r ? r.data : null;
+      });
+    }
+
+    /* ---------- 인원 추가 · 삭제 (v4: 8명 고정 해제) ---------- */
+    function addMember(name, idx) {
+      var no = needAdmin(); if (no) return no;
+
+      function memberRow(i, nm) {
+        return {
+          idx: i,
+          name: String(nm == null ? '' : nm).trim().slice(0, 24) || ('회원 ' + (i + 1)),
+          updated_at: new Date().toISOString()
+        };
+      }
+
+      function insertAt(i) {
+        if (i < 0 || i >= MAX_MEMBERS) {
+          return Promise.reject(new Error('인원은 ' + MAX_MEMBERS + '명까지 늘릴 수 있어요'));
+        }
+        return client.from(T.members).upsert(memberRow(i, name), { onConflict: 'idx' })
+          .then(function (r) {
+            if (r && r.error) {
+              var msg = memberLimitMessage(r.error);
+              throw new Error(msg || errText(r.error));
+            }
+            return i;
+          });
+      }
+
+      if (idx !== undefined && idx !== null && idx >= 0) return insertAt(Math.round(C.num(idx, -1)));
+      return client.from(T.members).select('idx').order('idx', { ascending: false }).limit(1)
+        .then(function (r) {
+          check(r);
+          var rows = (r && r.data) || [];
+          var next = rows.length ? Math.round(C.num(rows[0].idx, -1)) + 1 : 0;
+          return insertAt(next);
+        });
+    }
+
+    /* 회원을 지우고 뒤 번호를 한 칸씩 당긴다 (DB 안에서 한 번에) */
+    function removeMember(idx) {
+      var no = needAdmin(); if (no) return no;
+      var i = Math.round(C.num(idx, -1));
+      if (i < 0) return Promise.reject(new Error('없는 회원 번호예요'));
+      if (typeof client.rpc !== 'function') {
+        return Promise.reject(new Error('인원 삭제는 Supabase에 v4 설정이 필요해요. SQL Editor에서 supabase-migrate-v4-members.sql 을 한 번 실행해 주세요.'));
+      }
+      return client.rpc('remove_moim_member', { p_idx: i }).then(function (r) {
+        if (r && r.error) {
+          if (isMissingFunction(r.error)) {
+            throw new Error('인원 삭제는 Supabase에 v4 설정이 필요해요. SQL Editor에서 supabase-migrate-v4-members.sql 을 한 번 실행해 주세요.');
+          }
+          var msg = memberLimitMessage(r.error);
+          throw new Error(msg || errText(r.error));
+        }
+        return (r && r.data) || null;
+      });
     }
 
     function savePayment(year, month, idx, pay) {
@@ -278,7 +358,7 @@
       };
       /* 관련 회원은 migrate-v2 로 moim_expenses.member_idx 칸이 생긴 뒤에만 보낸다 */
       var mi = (x.memberIdx === null || x.memberIdx === undefined) ? null : Math.round(C.num(x.memberIdx, -1));
-      if (mi !== null && (mi < 0 || mi >= N)) mi = null;
+      if (mi !== null && mi < 0) mi = null;
       if (txnsSupported) row.member_idx = mi;
       return client.from(T.expenses).upsert(row, { onConflict: 'id' }).then(check);
     }
@@ -292,7 +372,7 @@
     function txnRow(t) {
       var p = C.parseISO(String(t.date || '').slice(0, 10)) || C.parseISO(C.todayISO());
       var idx = (t.memberIdx === null || t.memberIdx === undefined) ? null : Math.round(C.num(t.memberIdx, -1));
-      if (idx !== null && (idx < 0 || idx >= N)) idx = null;
+      if (idx !== null && idx < 0) idx = null;
       var kind = t.kind === 'out' ? 'out' : 'in';
       return {
         id: String(t.id || C.newTxnId()),
@@ -462,7 +542,7 @@
           };
           if (txnsSupported) {
             var mi = (x.memberIdx === null || x.memberIdx === undefined) ? null : Math.round(C.num(x.memberIdx, -1));
-            row.member_idx = (mi !== null && mi >= 0 && mi < N) ? mi : null;
+            row.member_idx = (mi !== null && mi >= 0) ? mi : null;
           }
           return row;
         })).then(check);
@@ -584,6 +664,8 @@
       signOut: signOut,
       saveSettings: saveSettings,
       saveMember: saveMember,
+      addMember: addMember,
+      removeMember: removeMember,
       savePayment: savePayment,
       saveExpense: saveExpense,
       deleteExpense: deleteExpense,
@@ -629,7 +711,7 @@
         { id: 'dt3', year: 2026, month: 12, member_idx: 4, tx_date: '2026-12-04', kind: 'in', category: '회비', description: '12월 회비 2차', amount: 15000, source: 'manual', memo: '' }
       ]
     };
-    for (var i = 0; i < N; i++) rows.members.push({ idx: i, name: '회원 ' + (i + 1) });
+    for (var i = 0; i < 8; i++) rows.members.push({ idx: i, name: '회원 ' + (i + 1) });
     return toState(rows);
   }
 
@@ -648,6 +730,8 @@
       signOut: function () { return Promise.resolve(null); },
       saveSettings: readOnly,
       saveMember: readOnly,
+      addMember: readOnly,
+      removeMember: readOnly,
       savePayment: readOnly,
       saveExpense: readOnly,
       deleteExpense: readOnly,

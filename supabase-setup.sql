@@ -7,13 +7,14 @@
 --   3) 화면 아래에 "Success" 가 뜨면 끝. 앱(config.js)에 URL·anon key 만 넣으면 동작합니다.
 --
 --  하는 일
---   · 표 6개 만들기 : 설정 / 명단 8명 / 월별 납부 / 지출 / 개인별 입출금 원장 / 문자 자동 입력 설정
+--   · 표 6개 만들기 : 설정 / 명단(인원 자유) / 월별 납부 / 지출 / 개인별 입출금 원장 / 문자 자동 입력 설정
 --   · 보안(RLS)    : 읽기는 누구나(비로그인 포함), 쓰기는 로그인한 관리자만
 --   · 실시간       : 바뀐 내용이 접속한 모든 사람 화면에 바로 반영
 --   · 초기값       : 2026년 · 12월 시작 · 회비 20,000원 · 벌금 10,000원 · 회원 1~8
 --   · 문자 자동입력 : 카뱅 문자(SMS)를 받아 장부에 넣는 함수 3개 (계좌 0273 · 카드 2687)
 --
---  ※ 이미 이 파일을 실행한 적이 있으면 관리자가 supabase-migrate-v2.sql · supabase-migrate-v3-sms.sql 만 따로 실행하면 됩니다.
+--  ※ 이미 이 파일을 실행한 적이 있으면 관리자가 supabase-migrate-v2.sql · supabase-migrate-v3-sms.sql · supabase-migrate-v4-members.sql 만 따로 실행하면 됩니다.
+--  ※ 이 파일은 처음부터 인원 제한 없이(0 이상) 만들고, 회원 삭제 함수(remove_moim_member)까지 넣습니다.
 --
 --  관리자 계정은 SQL 이 아니라 대시보드에서 만듭니다. (파일 맨 아래 안내 참고)
 -- ============================================================================
@@ -36,9 +37,9 @@ create table if not exists public.moim_settings (
   constraint moim_settings_single_row check (id = 1)
 );
 
--- 1-2. 명단 (8명 고정, idx 0~7)
+-- 1-2. 명단 (인원은 앱에서 자유롭게 늘리고 줄인다 · idx 0 이상)
 create table if not exists public.moim_members (
-  idx        int primary key check (idx between 0 and 7),
+  idx        int primary key check (idx >= 0),
   name       text not null check (char_length(name) between 1 and 24),
   updated_at timestamptz not null default now()
 );
@@ -47,7 +48,7 @@ create table if not exists public.moim_members (
 create table if not exists public.moim_payments (
   year          int    not null check (year between 1900 and 2200),
   month         int    not null check (month between 1 and 12),
-  member_idx    int    not null check (member_idx between 0 and 7),
+  member_idx    int    not null check (member_idx >= 0),
   pay_day       int    check (pay_day between 1 and 31),   -- null = 미납
   actual_amount bigint check (actual_amount >= 0),          -- null = 자동 계산액
   updated_at    timestamptz not null default now(),
@@ -62,7 +63,7 @@ create table if not exists public.moim_expenses (
   amount      bigint not null check (amount >= 0),
   method      text   not null default '기타',
   memo        text   default '',
-  member_idx  int    check (member_idx between 0 and 7),      -- 관련 회원 (null = 모임 공통)
+  member_idx  int    check (member_idx >= 0),                 -- 관련 회원 (null = 모임 공통)
   created_at  timestamptz not null default now()
 );
 
@@ -71,7 +72,7 @@ create table if not exists public.moim_transactions (
   id          text primary key,
   year        int    not null check (year between 1900 and 2200),
   month       int    not null check (month between 1 and 12),
-  member_idx  int    check (member_idx between 0 and 7),     -- null = 모임 공통
+  member_idx  int    check (member_idx >= 0),                -- null = 모임 공통
   tx_date     date   not null,
   kind        text   not null check (kind in ('in', 'out')), -- in 입금 / out 출금
   category    text   not null default '회비',               -- 회비 · 벌금 · 환급 · 지출 · 기타
@@ -632,6 +633,93 @@ grant execute on function public.ingest_kakao_sms(text, text, text) to anon, aut
 --   -- 같은 방식으로 moim_members / moim_payments / moim_expenses 의
 --   -- insert·update·delete 정책도 지우고 moim_admin_write 하나로 바꿉니다.
 -- ============================================================================
+
+
+-- ============================================================================
+--  6-1. 인원 늘리기·줄이기 (supabase-migrate-v4-members.sql 과 같은 내용)
+--     * 표는 위에서 이미 "0 이상"으로 만들었으므로, 여기서는 삭제 함수만 만든다.
+--     * 회원 한 명을 지우면 그 회원의 납부·지출·입출금 기록도 함께 지우고,
+--       뒤 번호를 한 칸씩 당겨 번호가 비지 않게 정리한다 (관리자 로그인 전용).
+-- ============================================================================
+
+create or replace function public.remove_moim_member(p_idx int)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_name    text;
+  v_count   int;
+  v_pay     int := 0;
+  v_exp     int := 0;
+  v_tx      int := 0;
+begin
+  if auth.role() is distinct from 'authenticated' then
+    raise exception '관리자 로그인이 필요해요' using errcode = '42501';
+  end if;
+
+  if p_idx is null or p_idx < 0 then
+    raise exception '없는 회원 번호예요' using errcode = '22023';
+  end if;
+
+  select count(*) into v_count from public.moim_members;
+  if v_count <= 1 then
+    raise exception '인원은 최소 1명은 남겨야 해요' using errcode = '22023';
+  end if;
+
+  select m.name into v_name from public.moim_members m where m.idx = p_idx;
+  if v_name is null then
+    raise exception '없는 회원 번호예요' using errcode = '22023';
+  end if;
+
+  delete from public.moim_payments where member_idx = p_idx;
+  get diagnostics v_pay = row_count;
+
+  if to_regclass('public.moim_expenses') is not null then
+    delete from public.moim_expenses where member_idx = p_idx;
+    get diagnostics v_exp = row_count;
+  end if;
+
+  if to_regclass('public.moim_transactions') is not null then
+    delete from public.moim_transactions where member_idx = p_idx;
+    get diagnostics v_tx = row_count;
+  end if;
+
+  delete from public.moim_members where idx = p_idx;
+
+  -- 뒤 번호를 한 칸씩 당긴다 (잠깐 +1000 으로 비켜 두었다가 내린다)
+  update public.moim_members set idx = idx + 1000 where idx > p_idx;
+  update public.moim_members set idx = idx - 1001 where idx > p_idx + 1000;
+
+  update public.moim_payments set member_idx = member_idx + 1000 where member_idx > p_idx;
+  update public.moim_payments set member_idx = member_idx - 1001 where member_idx > p_idx + 1000;
+
+  if to_regclass('public.moim_expenses') is not null then
+    update public.moim_expenses set member_idx = member_idx + 1000 where member_idx > p_idx;
+    update public.moim_expenses set member_idx = member_idx - 1001 where member_idx > p_idx + 1000;
+  end if;
+
+  if to_regclass('public.moim_transactions') is not null then
+    update public.moim_transactions set member_idx = member_idx + 1000 where member_idx > p_idx;
+    update public.moim_transactions set member_idx = member_idx - 1001 where member_idx > p_idx + 1000;
+  end if;
+
+  return jsonb_build_object(
+    'ok', true,
+    'removed', p_idx,
+    'name', v_name,
+    'payments', v_pay,
+    'expenses', v_exp,
+    'transactions', v_tx,
+    'members', v_count - 1
+  );
+end;
+$$;
+
+revoke all on function public.remove_moim_member(int) from public;
+revoke all on function public.remove_moim_member(int) from anon;
+grant execute on function public.remove_moim_member(int) to authenticated;
 
 
 -- ============================================================================

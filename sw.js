@@ -4,16 +4,16 @@
    장부 데이터는 항상 Supabase 에서 새로 받아 온다.
    index.html · config.js 는 네트워크 우선이라 수정하면 바로 반영된다.
    ============================================================ */
-var CACHE = 'moim-dues-v6';
+var CACHE = 'moim-dues-v7';
 var ASSETS = [
   './',
   './index.html',
-  './styles.css?v=6',
+  './styles.css?v=7',
   './config.js',
-  './core.js?v=6',
-  './store.js?v=6',
-  './xlsx.js?v=6',
-  './app.js?v=6',
+  './core.js?v=7',
+  './store.js?v=7',
+  './xlsx.js?v=7',
+  './app.js?v=7',
   './manifest.json',
   './icons/icon-192.png',
   './icons/icon-512.png',

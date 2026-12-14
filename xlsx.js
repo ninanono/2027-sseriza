@@ -3,7 +3,7 @@
    ExcelJS(vendor/exceljs.min.js)로 시트 4장을 만들고,
    숫자는 실제 셀 수식(SUM · SUMIFS · COUNTIFS · IF)으로 연결한다.
      · 요약_이월금       규칙 · 회원별 요약 · 월별 정산(수식)
-     · 월별_회비납부     12개월 × 8명 (수식 + 서식)
+     · 월별_회비납부     12개월 × 인원 (수식 + 서식)
      · 지출내역          지출 전부 + 합계 · 회원별 합계
      · 개인별_입출금내역  회원별 입출금 + 회원별 합계
    화면(app.js)과 무관하게 window.MoimExcel.build(opts) 하나로 쓴다.
@@ -153,7 +153,7 @@
 
     var sub = v.year + '년 · ' + v.startMonth + '월부터 집계 · ' + members.length + '명 · 회비 ' +
       fmt(s.fee) + '원 / 벌금 ' + fmt(s.unit) + '원 · ' + v.refDate + ' 기준';
-    title(ws, 8, '모임회비 장부 ' + v.year + '년', sub);
+    title(ws, 8, '쎄리자 회비 장부 ' + v.year + '년', sub);
 
     /* ---- 모임 규칙 ---- */
     var r = 4;
@@ -696,11 +696,11 @@
     opts = opts || {};
     var views = opts.views || {};
     var wb = new root.ExcelJS.Workbook();
-    wb.creator = '모임회비 장부';
-    wb.lastModifiedBy = '모임회비 장부';
+    wb.creator = '쎄리자 회비 장부';
+    wb.lastModifiedBy = '쎄리자 회비 장부';
     wb.created = opts.now || new Date();
     wb.modified = wb.created;
-    wb.title = '모임회비 장부 ' + (opts.view ? opts.view.year : '') + '년';
+    wb.title = '쎄리자 회비 장부 ' + (opts.view ? opts.view.year : '') + '년';
 
     /* 앱 화면에서 만든 계산 결과를 그대로 쓴다 */
     var d = {

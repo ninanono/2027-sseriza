@@ -4,25 +4,25 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
-<title>모임통장 회비 관리</title>
-<meta name="description" content="8명이 함께 보고 관리자만 수정하는 모임 회비·벌금·지출 장부">
+<title>쎄리자 회비 장부</title>
+<meta name="description" content="여럿이 함께 보고 관리자만 수정하는 모임 회비·벌금·지출 장부">
 <meta name="robots" content="noindex, nofollow">
 <meta name="theme-color" content="#1e5b49">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
-<meta name="apple-mobile-web-app-title" content="회비 장부">
+<meta name="apple-mobile-web-app-title" content="쎄리자 회비 장부">
 <link rel="manifest" href="manifest.json">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
-<link rel="stylesheet" href="styles.css?v=6">
+<link rel="stylesheet" href="styles.css?v=7">
 </head>
 <body>
 <div class="app">
 
   <header class="hd">
     <div>
-      <h1>회비 장부</h1>
+      <h1>쎄리자 회비 장부</h1>
       <p class="sub" id="hdSub">불러오는 중…</p>
     </div>
     <div class="hd-acts">
@@ -64,6 +64,14 @@
       <button type="button" data-tab="member">개인별 내역</button>
     </div>
   </nav>
+
+  <!-- ===== 연도 선택 (모든 탭에서 보임 · 누구나 전환) ===== -->
+  <div class="yearbar" id="yearBar" aria-label="보기 연도">
+    <button class="ynav" type="button" id="yearPrev" data-act="yearprev" aria-label="이전 해">‹</button>
+    <div class="chips ychips" id="yearChips"></div>
+    <button class="ynav" type="button" id="yearNext" data-act="yearnext" aria-label="다음 해">›</button>
+    <button class="yadd" type="button" id="yearAdd" data-act="yearadd" aria-label="연도 추가">+ 연도</button>
+  </div>
 
   <!-- ===== 카뱅 내역 불러오기 (관리자 · 월별 회비/지출 어느 탭에서든) ===== -->
   <div class="card pad kakao-panel" id="kakaoPanel" hidden>
@@ -211,9 +219,14 @@
               <div class="dwrap"><input type="date" id="inRef" data-set="ref"><button class="btn sm" type="button" id="refToday" data-act="refToday">오늘로</button></div>
             </div>
           </div>
-          <p class="set-note">시작 월보다 앞선 달은 집계에서 빠집니다. 기준일을 비워 두면 오늘 날짜로 벌금이 자동으로 쌓이고, 날짜를 넣으면 그날 기준으로 미리 볼 수 있어요. 해가 바뀌면 작년 12월 잔액을 ‘기초 이월 금액’에 넣어 주세요.</p>
+          <p class="set-note">시작 월보다 앞선 달은 집계에서 빠집니다. 기준일을 비워 두면 오늘 날짜로 벌금이 자동으로 쌓이고, 날짜를 넣으면 그날 기준으로 미리 볼 수 있어요. 다음 해 잔액은 위쪽 연도 바에서 해를 넘기면 작년 12월 잔액이 자동으로 이월됩니다.</p>
           <div class="names" id="memberNames"></div>
-          <p class="set-note">이름은 여기서 고치면 모든 화면과 함께 보는 사람 화면에 바로 반영됩니다.</p>
+          <div class="row nadd" id="memAddRow" hidden>
+            <button class="btn sm" type="button" id="btnMemAdd" data-act="memadd">+ 인원 추가</button>
+            <span class="nadd-note">인원은 몇 명이든 늘리고 줄일 수 있어요 (최소 1명).</span>
+          </div>
+          <div class="note warn" id="memDelConfirm" hidden></div>
+          <p class="set-note">이름·인원은 여기서 고치면 모든 화면과 함께 보는 사람 화면에 바로 반영됩니다.</p>
           <p class="set-note ro-note" id="setLockNote" hidden>🔒 설정·명단 수정은 관리자 로그인 후에 할 수 있어요. 지금 화면은 보기 전용입니다.</p>
           <div class="data-row">
             <button class="btn sm" type="button" data-act="json">JSON 백업</button>
@@ -388,9 +401,9 @@
 <script src="vendor/supabase-js-2.120.0.js"></script>
 <script src="vendor/exceljs.min.js"></script>
 <script src="config.js"></script>
-<script src="core.js?v=6"></script>
-<script src="store.js?v=6"></script>
-<script src="xlsx.js?v=6"></script>
-<script src="app.js?v=6"></script>
+<script src="core.js?v=7"></script>
+<script src="store.js?v=7"></script>
+<script src="xlsx.js?v=7"></script>
+<script src="app.js?v=7"></script>
 </body>
 </html>

@@ -1,7 +1,7 @@
 {
-  "name": "모임통장 회비 관리",
-  "short_name": "회비 장부",
-  "description": "8명이 함께 보고 관리자만 수정하는 모임 회비·벌금·지출 장부",
+  "name": "쎄리자 회비 장부",
+  "short_name": "쎄리자 회비",
+  "description": "여럿이 함께 보고 관리자만 수정하는 모임 회비·벌금·지출 장부",
   "lang": "ko",
   "dir": "ltr",
   "start_url": "./",
