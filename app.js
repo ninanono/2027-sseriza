@@ -206,6 +206,7 @@
     if (!V) {
       V = C.buildYearForView({
         year: S.year, startMonth: S.startMonth, baseCarry: S.carry,
+        extraYears: S.extraYears,
         fee: S.fee, unit: S.unit, refDate: refIso(), rule: ruleNow(), title: titleNow(),
         members: S.members.length ? S.members : C.defaultMembers(),
         payments: S.payments, expenses: S.expenses, txns: S.txns
@@ -238,6 +239,16 @@
     S.txns = (d.txns || []).slice();
     S.notices = (d.notices || []).slice();
     S.contacts = d.contacts || {};
+    /* 남겨 둠 연도(v6 extra_years) — 기록이 없어도 연도 탭에 남는다 (예: 2026) */
+    var ey = d.settings.extraYears;
+    if (typeof ey === 'string') { try { ey = JSON.parse(ey); } catch (e) { ey = null; } }
+    if (Array.isArray(ey)) {
+      ey.forEach(function (v) {
+        var y = Math.round(C.num(v, 0));
+        if (y >= 1900 && y <= 2200 && S.extraYears.indexOf(y) < 0) S.extraYears.push(y);
+      });
+      S.extraYears.sort(function (a, b) { return a - b; });
+    }
     if (DB) {
       if (DB.txnsSupported) S.txnsOk = !!DB.txnsSupported();
       S.noticesOk = !!(DB.noticesSupported && DB.noticesSupported());
@@ -343,6 +354,11 @@
     S.openIdx = null;
     S.nameDel = null;
     V = null;
+    /* 그 해에서 지금 보던 달이 집계 제외면 그 해의 기준 달로 옮긴다
+       (예: 2027년 1월 시작 장부에서 2026년 탭 → 12월) */
+    var nv = view();
+    var cur = nv.months[S.month - 1];
+    if (cur && cur.state === 'excluded') S.month = nv.focusMonth;
     syncFormDates();
     render();
   }
@@ -532,10 +548,14 @@
       $('monthNote').textContent = '집계 시작 월(' + v.startMonth + '월)보다 앞선 달이라 집계에서 빠집니다. 설정에서 시작 월을 바꾸면 다시 계산됩니다.';
       $('monthCard').hidden = true;
     } else {
-      $('monthNote').hidden = mon.state !== 'planned';
+      $('monthNote').hidden = mon.state !== 'planned' && !v.preStart;
       if (mon.state === 'planned') {
         $('monthNote').className = 'note';
         $('monthNote').textContent = '아직 시작하지 않은 달이에요. 미리 입금일을 적어 둘 수 있고, 그 달이 되면 자동으로 계산됩니다.';
+      } else if (v.preStart) {
+        $('monthNote').className = 'note';
+        $('monthNote').textContent = '시작 전 해(' + v.year + '년)예요 — 여기서 기록한 입금·지출이 ' +
+          S.year + '년 기초 이월로 이어집니다. (벌금은 매기지 않아요)';
       }
       $('monthCard').hidden = false;
       $('memberList').innerHTML = mon.rows.map(function (r) {
@@ -1525,11 +1545,29 @@
       S.expEdit = null;
       S.delId = null;
       resetExpForm();
-      render({ settings: true });
+      clearPhonesAndSms();   /* 번호·문자 내용을 메모리와 화면에서 바로 비운다 */
+      render({ settings: true, names: true });
       toast('로그아웃했어요 — 다시 보기 전용으로 돌아갑니다');
     }).catch(function (err) {
       toast('로그아웃하지 못했어요 — ' + window.MoimBackend.errText(err));
     });
+  }
+
+  /* 로그아웃: 전화번호·문자 미리보기를 메모리와 화면에서 함께 지운다.
+     (전화번호는 관리자에게만 보여야 하므로 화면에 잠시도 남기지 않는다) */
+  function clearPhonesAndSms() {
+    S.contacts = {};
+    S.smsSel = null;
+    S.smsText = '';
+    S.smsEdited = false;
+    S.smsNoticeId = '';
+    var ta = $('smsPreview');
+    if (ta) ta.value = '';
+    var who = $('smsWhoBox');
+    if (who) who.innerHTML = '';
+    if ($('smsWhoNote')) $('smsWhoNote').textContent = '';
+    if ($('smsOpenNote')) $('smsOpenNote').textContent = '';
+    if ($('smsScheduleNote')) $('smsScheduleNote').textContent = '';
   }
 
   function handleAuth(admin, email) {
@@ -1539,9 +1577,10 @@
     if (changed) {
       if (!admin) {
         S.openIdx = null; S.expEdit = null; S.delId = null;
-        resetSms();          /* 로그아웃하면 토큰을 화면에서 지운다 */
+        clearPhonesAndSms();  /* 전화번호·문자 미리보기를 즉시 지운다 */
+        resetSms();           /* 로그아웃하면 토큰을 화면에서 지운다 */
       }
-      render({ settings: true });
+      render({ settings: true, names: true });
     } else {
       applyLock();
     }
@@ -1768,12 +1807,18 @@
       var dd = parseInt(val, 10);
       if (!isFinite(dd) || dd < 1 || dd > 31) { toast('납부 기한은 1~31일로 넣어 주세요'); el.value = S.dueDay; return; }
       S.dueDay = dd; patch.dueDay = dd;
+      /* 기한만 바꿔도 유예·구간은 지금 값을 그대로 함께 저장한다
+         (안 보내면 서버가 기본값으로 되돌린다) */
+      patch.graceDay = S.graceDay;
+      patch.tiers = S.tiers;
       V = null;
     } else if (field === 'grace') {
       if (!S.cols.rule) { toast('유예 마감 저장은 v5 설정 후에 쓸 수 있어요'); render({ settings: true }); return; }
       var gg = parseInt(val, 10);
       if (!isFinite(gg) || gg < 0 || gg > 31) { toast('유예 마감은 0~31일로 넣어 주세요'); el.value = S.graceDay; return; }
       S.graceDay = gg; patch.graceDay = gg;
+      patch.dueDay = S.dueDay;
+      patch.tiers = S.tiers;
       V = null;
     } else if (field === 'ref') {
       if (val && !C.parseISO(val)) { toast('날짜를 확인해 주세요'); el.value = S.refDate; return; }
@@ -2974,6 +3019,10 @@
     if ($('autoToken')) $('autoToken').textContent = token || '—';
     if ($('autoUnpaidBody')) $('autoUnpaidBody').textContent = token ? unpaidBodyText(token) : '—';
     if ($('autoNoticeBody')) $('autoNoticeBody').textContent = token ? noticeBodyText(token) : '—';
+    if ($('smsScheduleNote')) {
+      $('smsScheduleNote').textContent = C.smsScheduleText(ruleNow(), S.unit) +
+        ' — 그날에 맞는 문구가 자동으로 만들어지고, 지난달까지 미납이 있으면 회비·벌금을 합산해 안내해요.';
+    }
     if ($('autoState')) {
       $('autoState').textContent = SMS.busy ? '설정을 불러오는 중…'
         : SMS.err ? SMS.err
@@ -2983,9 +3032,10 @@
     }
   }
 
+  /* 단축어 본문 — 연·월을 넣지 않으면 부를 때(그날)의 연·월이 자동으로 들어간다.
+     매월 자동화는 이 본문 하나로 1월·2월… 이 알아서 바뀐다. */
   function unpaidBodyText(token) {
-    var v = view();
-    return '{"p_token":"' + token + '","p_year":' + v.year + ',"p_month":' + S.month + '}';
+    return '{"p_token":"' + token + '"}';
   }
 
   function noticeBodyText(token) {
@@ -3397,6 +3447,9 @@
     S.refAuto = true;
     applyData(emptyState());
     S.loaded = false;
+    /* 빈 상태(2026년 12월)가 보는 연도를 잡아 두지 않게 비운다.
+       실제 장부(서버)를 받으면 그 해(예: 2027)를 기준으로 시작한다. */
+    S.viewYear = 0;
     bindEvents();
 
     DB = window.MoimBackend.create({

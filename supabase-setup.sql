@@ -44,6 +44,7 @@ create table if not exists public.moim_settings (
   grace_day   int    not null default 7 check (grace_day between 0 and 31),     -- 유예 마감 일
   tiers       jsonb  not null default                                          -- 연체 구간
     '[{"fromDay":8,"units":1},{"fromDay":15,"units":2},{"fromDay":22,"units":3},{"fromDay":29,"units":4}]'::jsonb,
+  extra_years jsonb  not null default '[]'::jsonb,                           -- 기록이 없어도 연도 탭에 남길 해
   updated_at  timestamptz not null default now(),
   constraint moim_settings_single_row check (id = 1)
 );
@@ -904,10 +905,15 @@ $$;
 revoke all on function public.set_member_phone(int, text) from public;
 grant execute on function public.set_member_phone(int, text) to authenticated;
 
+-- p_day 가 붙은 새 함수로 바꾼다. 예전 3인자 함수가 남아 있으면
+-- 3개로 부를 때 어느 함수인지 몰라 오류가 나므로 먼저 지운다.
+drop function if exists public.get_unpaid_sms_targets(text, int, int);
+
 create or replace function public.get_unpaid_sms_targets(
   p_token text,
   p_year  int default null,
-  p_month int default null
+  p_month int default null,
+  p_day   int default null
 )
 returns jsonb
 language plpgsql
@@ -915,28 +921,47 @@ security definer
 set search_path = public
 as $$
 declare
-  v_cfg     public.moim_sms_config%rowtype;
-  v_title   text;
-  v_start   int;
-  v_fee     bigint;
-  v_unit    bigint;
-  v_due     int;
-  v_grace   int;
-  v_tiers   jsonb;
-  v_today   date;
-  v_year    int;
-  v_month   int;
-  v_elapsed int;
-  v_m       record;
-  v_day     int;
-  v_units   int;
-  v_total   bigint;
-  v_paid    bigint;
-  v_cnt     int;
-  v_short   bigint;
-  v_phone   text;
-  v_msg     text;
-  v_out     jsonb := '[]'::jsonb;
+  v_cfg       public.moim_sms_config%rowtype;
+  v_title     text;
+  v_syear     int;
+  v_start     int;
+  v_fee       bigint;
+  v_unit      bigint;
+  v_due       int;
+  v_grace     int;
+  v_tiers     jsonb;
+  v_today     date;
+  v_year      int;
+  v_month     int;
+  v_day       int;
+  v_dim       int;
+  v_cur       date;
+  v_last      date;
+  v_yr        int;
+  v_mo        int;
+  v_ref_day   int;
+  v_pay       int;
+  v_units     int;
+  v_total     bigint;
+  v_paid      bigint;
+  v_cnt       int;
+  v_short     bigint;
+  v_phone     text;
+  v_msg       text;
+  v_day_type  text;
+  v_out       jsonb := '[]'::jsonb;
+  v_m         record;
+  v_elem      jsonb;
+  v_sum_due   bigint;
+  v_sum_paid  bigint;
+  v_short_sum bigint;
+  v_cur_short bigint;
+  v_cur_pen   bigint;
+  v_prev      bigint;
+  v_prev_pen  bigint;
+  v_months    jsonb;
+  v_lines     text;
+  v_lbl       text;
 begin
   select * into v_cfg from public.moim_sms_config s where s.id = 1;
   if not found then
@@ -957,12 +982,22 @@ begin
     return jsonb_build_object('ok', false, 'error', 'bad_year');
   end if;
 
-  select s.title, s.start_month, s.fee, s.unit, s.due_day, s.grace_day, s.tiers
-    into v_title, v_start, v_fee, v_unit, v_due, v_grace, v_tiers
+  v_dim := extract(day from (make_date(v_year, v_month, 1) + interval '1 month - 1 day'))::int;
+  v_day := coalesce(p_day, extract(day from v_today)::int);
+  if v_day < 1 or v_day > 31 then
+    return jsonb_build_object('ok', false, 'error', 'bad_day');
+  end if;
+  if v_day > v_dim then
+    v_day := v_dim;               -- 2월 31일처럼 없는 날은 그 달 말일로
+  end if;
+
+  select s.title, s.year, s.start_month, s.fee, s.unit, s.due_day, s.grace_day, s.tiers
+    into v_title, v_syear, v_start, v_fee, v_unit, v_due, v_grace, v_tiers
     from public.moim_settings s
    where s.id = 1;
 
   v_title := coalesce(nullif(btrim(coalesce(v_title, '')), ''), '모임 회비');
+  v_syear := coalesce(v_syear, extract(year from v_today)::int);
   v_start := coalesce(v_start, 1);
   v_fee   := coalesce(v_fee, 20000);
   v_unit  := coalesce(v_unit, 10000);
@@ -970,16 +1005,14 @@ begin
   v_grace := coalesce(v_grace, 7);
   v_tiers := coalesce(v_tiers, '[]'::jsonb);
 
-  -- 집계 시작 월보다 앞선 달은 미납이 아니다
-  if v_month < v_start then
-    return jsonb_build_object('ok', true, 'year', v_year, 'month', v_month,
-      'count', 0, 'targets', '[]'::jsonb, 'note', 'before_start');
-  end if;
-
-  v_elapsed := v_today - make_date(v_year, v_month, 1);
-  if v_elapsed < 0 then
-    return jsonb_build_object('ok', true, 'year', v_year, 'month', v_month,
-      'count', 0, 'targets', '[]'::jsonb, 'note', 'not_started');
+  -- 집계 시작(2027년 1월)보다 앞선 연·월은 미납이 아니다 (2026년은 탭에만 남는다)
+  if v_year < v_syear or (v_year = v_syear and v_month < v_start) then
+    return jsonb_build_object(
+      'ok', true, 'year', v_year, 'month', v_month, 'day', v_day,
+      'start_year', v_syear, 'start_month', v_start,
+      'count', 0, 'targets', '[]'::jsonb,
+      'note', 'not_started', 'before_start', true
+    );
   end if;
 
   for v_m in
@@ -987,79 +1020,133 @@ begin
       from public.moim_members m
      order by m.idx
   loop
-    -- 6-1. 입금일 (원장에 입금이 있으면 가장 늦은 날, 없으면 월별 회비의 입금일)
-    v_day := null;
-    select max(extract(day from t.tx_date)::int)
-      into v_day
-      from public.moim_transactions t
-     where t.year = v_year
-       and t.month = v_month
-       and t.member_idx = v_m.idx
-       and t.kind = 'in';
+    v_sum_due   := 0;
+    v_sum_paid  := 0;
+    v_short_sum := 0;
+    v_cur_short := 0;
+    v_cur_pen   := 0;
+    v_prev      := 0;
+    v_prev_pen  := 0;
+    v_months    := '[]'::jsonb;
+    v_lines     := '';
 
-    if v_day is null then
-      select p.pay_day
-        into v_day
-        from public.moim_payments p
-       where p.year = v_year
-         and p.month = v_month
-         and p.member_idx = v_m.idx;
-    end if;
+    v_cur  := make_date(v_syear, v_start, 1);
+    v_last := make_date(v_year, v_month, 1);
 
-    -- 6-2. 벌금 단위 (기한·유예 안이면 0, 지났으면 그 날에 맞는 구간의 단위)
-    v_units := 0;
-    if v_day is null then
-      if (v_elapsed + 1) > v_grace then
+    -- 집계 시작 월부터 이번 달까지 한 달씩 (지난 달 미납도 함께 합산)
+    while v_cur <= v_last loop
+      v_yr := extract(year from v_cur)::int;
+      v_mo := extract(month from v_cur)::int;
+
+      -- 지난 달은 그 달 말일, 이번 달은 오늘(또는 p_day) 기준
+      if v_cur < v_last then
+        v_ref_day := extract(day from (v_cur + interval '1 month - 1 day'))::int;
+      else
+        v_ref_day := v_day;
+      end if;
+
+      -- 그 달 입금일 (원장 입금이 있으면 가장 늦은 날 → 없으면 월별 회비의 입금일)
+      v_pay := null;
+      select max(extract(day from t.tx_date)::int)
+        into v_pay
+        from public.moim_transactions t
+       where t.year = v_yr
+         and t.month = v_mo
+         and t.member_idx = v_m.idx
+         and t.kind = 'in';
+
+      if v_pay is null then
+        select p.pay_day
+          into v_pay
+          from public.moim_payments p
+         where p.year = v_yr
+           and p.month = v_mo
+           and p.member_idx = v_m.idx;
+      end if;
+
+      -- 벌금 단위 (기한·유예 안이면 0, 지났으면 그 날에 맞는 구간의 단위)
+      v_units := 0;
+      if v_pay is null then
+        if v_ref_day > v_grace then
+          select (e.value->>'units')::int
+            into v_units
+            from jsonb_array_elements(v_tiers) as e(value)
+           where (e.value->>'fromDay')::int <= v_ref_day
+           order by (e.value->>'fromDay')::int desc
+           limit 1;
+        end if;
+      elsif v_pay > v_grace then
         select (e.value->>'units')::int
           into v_units
           from jsonb_array_elements(v_tiers) as e(value)
-         where (e.value->>'fromDay')::int <= (v_elapsed + 1)
+         where (e.value->>'fromDay')::int <= v_pay
          order by (e.value->>'fromDay')::int desc
          limit 1;
       end if;
-    elsif v_day > v_grace then
-      select (e.value->>'units')::int
-        into v_units
-        from jsonb_array_elements(v_tiers) as e(value)
-       where (e.value->>'fromDay')::int <= v_day
-       order by (e.value->>'fromDay')::int desc
-       limit 1;
-    end if;
-    v_units := coalesce(v_units, 0);
+      v_units := coalesce(v_units, 0);
 
-    v_total := v_fee + (v_units::bigint * v_unit);
+      v_total := v_fee + (v_units::bigint * v_unit);
 
-    -- 6-3. 낸 돈 (원장 입금 합계 → 없으면 월별 회비의 실제 입금액 → 입금일만 있으면 자동 계산액)
-    v_cnt  := 0;
-    v_paid := 0;
-    select count(*), coalesce(sum(t.amount), 0)
-      into v_cnt, v_paid
-      from public.moim_transactions t
-     where t.year = v_year
-       and t.month = v_month
-       and t.member_idx = v_m.idx
-       and t.kind = 'in';
+      -- 낸 돈 (원장 입금 합계 → 없으면 월별 회비의 실제 입금액 → 입금일만 있으면 자동 계산액)
+      v_cnt  := 0;
+      v_paid := 0;
+      select count(*), coalesce(sum(t.amount), 0)
+        into v_cnt, v_paid
+        from public.moim_transactions t
+       where t.year = v_yr
+         and t.month = v_mo
+         and t.member_idx = v_m.idx
+         and t.kind = 'in';
 
-    if v_cnt = 0 then
-      v_paid := null;
-      select p.actual_amount
-        into v_paid
-        from public.moim_payments p
-       where p.year = v_year
-         and p.month = v_month
-         and p.member_idx = v_m.idx;
-      if v_paid is null and v_day is not null then
-        v_paid := v_total;
+      if v_cnt = 0 then
+        v_paid := null;
+        select p.actual_amount
+          into v_paid
+          from public.moim_payments p
+         where p.year = v_yr
+           and p.month = v_mo
+           and p.member_idx = v_m.idx;
+        if v_paid is null and v_pay is not null then
+          v_paid := v_total;
+        end if;
+        v_paid := coalesce(v_paid, 0);
       end if;
-      v_paid := coalesce(v_paid, 0);
-    end if;
 
-    v_short := v_total - v_paid;
-    if v_short <= 0 then
+      v_short := v_total - v_paid;
+
+      v_sum_due  := v_sum_due + v_total;
+      v_sum_paid := v_sum_paid + v_paid;
+
+      if v_short > 0 then
+        v_short_sum := v_short_sum + v_short;
+        v_months := v_months || jsonb_build_array(jsonb_build_object(
+          'year',    v_yr,
+          'month',   v_mo,
+          'fee',     v_fee,
+          'units',   v_units,
+          'penalty', v_units::bigint * v_unit,
+          'due',     v_total,
+          'paid',    v_paid,
+          'shortage', v_short
+        ));
+        if v_cur = v_last then
+          v_cur_short := v_short;        -- 이번 달에 아직 낼 돈
+          v_cur_pen   := v_units::bigint * v_unit;
+        else
+          v_prev     := v_prev + v_short;    -- 지난달까지 미납
+          v_prev_pen := v_prev_pen + (v_units::bigint * v_unit);
+        end if;
+      end if;
+
+      v_cur := (v_cur + interval '1 month')::date;
+    end loop;
+
+    -- 누적으로 다 낸 회원은 보내지 않는다
+    if v_short_sum <= 0 then
       continue;
     end if;
 
-    -- 6-4. 전화번호가 있는 사람만
+    -- 전화번호가 있는 사람만
     v_phone := null;
     select c.phone
       into v_phone
@@ -1071,33 +1158,101 @@ begin
       continue;
     end if;
 
-    v_msg := '[' || v_title || '] ' || v_year || '년 ' || v_month || '월 회비'
-      || chr(10) || v_m.name || '님 ' || to_char(v_short, 'FM999,999,999') || '원이 아직 부족해요.'
-      || chr(10) || '납부하시면 입금일을 알려 주세요. 감사합니다!';
+    -- 그날에 맞는 머리글 · 첫 줄
+    v_day_type := case
+                    when v_day = 1     then 'start'
+                    when v_day = v_due then 'due'
+                    when v_day > v_due and (v_cur_pen > 0 or v_prev_pen > 0) then 'penalty'
+                    else 'remind'
+                  end;
+
+    if v_day_type = 'start' then
+      v_msg := '[' || v_title || '] ' || v_year || '년 ' || v_month || '월 회비 입금날'
+        || chr(10) || v_m.name || '님, 오늘은 ' || v_month || '월 회비('
+        || to_char(v_fee, 'FM999,999,999') || '원) 입금날입니다. ('
+        || v_due || '일까지 입금 부탁드려요)';
+    elsif v_day_type = 'due' then
+      v_msg := '[' || v_title || '] ' || v_year || '년 ' || v_month || '월 회비 입금 마지막 날'
+        || chr(10) || v_m.name || '님, 오늘은 ' || v_month || '월 회비 입금 마지막 날입니다.';
+    elsif v_day_type = 'penalty' and v_cur_short > 0 then
+      v_msg := '[' || v_title || '] ' || v_year || '년 ' || v_month || '월 회비 및 벌금 안내'
+        || chr(10) || v_m.name || '님, ' || v_month || '월 회비('
+        || to_char(v_fee, 'FM999,999,999') || '원)와 벌금('
+        || to_char(v_cur_pen, 'FM999,999,999') || '원) 입금 부탁드립니다.';
+    elsif v_day_type = 'penalty' then
+      v_msg := '[' || v_title || '] ' || v_year || '년 ' || v_month || '월 회비 및 벌금 안내'
+        || chr(10) || v_m.name || '님, 미납된 회비 및 벌금 입금 부탁드립니다.';
+    else
+      v_msg := '[' || v_title || '] ' || v_year || '년 ' || v_month || '월 회비 안내'
+        || chr(10) || v_m.name || '님, 미납된 회비 입금 부탁드립니다.';
+    end if;
+
+    -- 미납이 있는 달을 모두 나열 (연도가 다르면 연도도 표시)
+    for v_elem in select jsonb_array_elements(v_months) loop
+      v_lbl := case
+                 when (v_elem->>'year')::int <> v_year
+                   then (v_elem->>'year') || '년 ' || (v_elem->>'month') || '월'
+                 else (v_elem->>'month') || '월'
+               end;
+
+      if (v_day_type in ('start', 'due'))
+         and (v_elem->>'year')::int = v_year
+         and (v_elem->>'month')::int = v_month then
+        -- 이번 달: 회비만 (아직 벌금 없음)
+        v_lines := v_lines || chr(10) || '• ' || v_lbl || ' 회비: '
+          || to_char((v_elem->>'shortage')::bigint, 'FM999,999,999') || '원';
+      else
+        v_lines := v_lines || chr(10) || '• ' || v_lbl || ' 미납: '
+          || to_char((v_elem->>'shortage')::bigint, 'FM999,999,999') || '원 (회비 '
+          || to_char((v_elem->>'fee')::bigint, 'FM999,999,999') || '원';
+        if (v_elem->>'penalty')::bigint > 0 then
+          v_lines := v_lines || ' + 벌금 '
+            || to_char((v_elem->>'penalty')::bigint, 'FM999,999,999') || '원';
+        end if;
+        if (v_elem->>'paid')::bigint > 0 then
+          v_lines := v_lines || ', 기입금 '
+            || to_char((v_elem->>'paid')::bigint, 'FM999,999,999') || '원';
+        end if;
+        v_lines := v_lines || ')';
+      end if;
+    end loop;
+
+    v_msg := v_msg || v_lines
+      || chr(10) || '▶ 총 입금 요청액: ' || to_char(v_short_sum, 'FM999,999,999') || '원';
 
     v_out := v_out || jsonb_build_array(jsonb_build_object(
-      'member_idx', v_m.idx,
-      'name',       v_m.name,
-      'phone',      v_phone,
-      'due',        v_total,
-      'paid',       v_paid,
-      'shortage',   v_short,
-      'message',    v_msg
+      'member_idx',       v_m.idx,
+      'name',             v_m.name,
+      'phone',            v_phone,
+      'due',              v_sum_due,
+      'paid',             v_sum_paid,
+      'shortage',         v_short_sum,
+      'message',          v_msg,
+      'day_type',         v_day_type,
+      'current_shortage', v_cur_short,
+      'current_penalty',  v_cur_pen,
+      'prev_shortage',    v_prev,
+      'unpaid_months',    v_months
     ));
   end loop;
 
   return jsonb_build_object(
-    'ok', true,
-    'year', v_year,
-    'month', v_month,
-    'count', jsonb_array_length(v_out),
-    'targets', v_out
+    'ok',         true,
+    'year',       v_year,
+    'month',      v_month,
+    'day',        v_day,
+    'start_year', v_syear,
+    'start_month', v_start,
+    'due_day',    v_due,
+    'grace_day',  v_grace,
+    'count',      jsonb_array_length(v_out),
+    'targets',    v_out
   );
 end;
 $$;
 
-revoke all on function public.get_unpaid_sms_targets(text, int, int) from public;
-grant execute on function public.get_unpaid_sms_targets(text, int, int) to anon, authenticated;
+revoke all on function public.get_unpaid_sms_targets(text, int, int, int) from public;
+grant execute on function public.get_unpaid_sms_targets(text, int, int, int) to anon, authenticated;
 
 
 -- ============================================================================

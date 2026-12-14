@@ -15,7 +15,7 @@
 <link rel="manifest" href="manifest.json">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
-<link rel="stylesheet" href="styles.css?v=8">
+<link rel="stylesheet" href="styles.css?v=9">
 </head>
 <body>
 <div class="app">
@@ -252,7 +252,7 @@
               <div class="dwrap"><input type="date" id="inRef" data-set="ref"><button class="btn sm" type="button" id="refToday" data-act="refToday">오늘로</button></div>
             </div>
           </div>
-          <p class="set-note">시작 월보다 앞선 달은 집계에서 빠집니다. 기준일을 비워 두면 오늘 날짜로 벌금이 자동으로 쌓이고, 날짜를 넣으면 그날 기준으로 미리 볼 수 있어요. 다음 해 잔액은 위쪽 연도 바에서 해를 넘기면 작년 12월 잔액이 자동으로 이월됩니다.</p>
+          <p class="set-note">시작 월보다 앞선 달은 집계에서 빠집니다. 기준일을 비워 두면 오늘 날짜로 벌금이 자동으로 쌓이고, 날짜를 넣으면 그날 기준으로 미리 볼 수 있어요. 다음 해 잔액은 위쪽 연도 바에서 해를 넘기면 작년 12월 잔액이 자동으로 이월됩니다. 시작 전 해(예: 2026년) 탭은 12월만 기록용으로 열리고, 그 해 12월 말 잔액이 시작 연도(2027년) 기초 이월로 이어집니다 — 위 기초 이월금은 그보다 앞선 시작 잔액입니다.</p>
 
           <div class="rule-box">
             <div class="rule-h">납부 기한 · 유예 · 구간별 벌금</div>
@@ -313,7 +313,10 @@
           <summary>📱 문자 발송 (관리자)</summary>
           <div class="sms-body">
             <p class="sms-lead">미납자에게 안내를 보내거나 공지를 문자로 돌릴 수 있어요.
-              <b>지금 보내기</b>는 폰의 문자앱을 그대로 열고(무료 · 직접 보내기), <b>아이폰 단축어 자동화</b>를 쓰면 매월 정해진 날 미납자에게 자동으로 나가요.</p>
+              <b>지금 보내기</b>는 폰의 문자앱을 그대로 열고(무료 · 직접 보내기), <b>아이폰 단축어 자동화</b>를 쓰면
+              매월 <b>1일 · 5일 · 8일 · 15일 · 22일 · 29일</b>에 그날에 맞는 문구로 미납자에게 자동으로 나가요.
+              이번 달 제목과 지난달까지의 미납 회비·벌금은 장부가 알아서 계산합니다.</p>
+            <p class="hint" id="smsScheduleNote">매월 1일(입금날) · 5일(입금 마지막 날) · 8일(벌금 1만 원) · 15일(벌금 2만 원) · 22일(벌금 3만 원) · 29일(벌금 4만 원)</p>
 
             <div class="chips" id="smsKindChips">
               <button type="button" class="on" data-act="smskind" data-k="unpaid">미납자에게</button>
@@ -349,11 +352,14 @@
               <div class="sms-state" id="autoState">관리자 로그인 후 볼 수 있어요.</div>
 
               <ol class="sms-steps">
-                <li><b>매월 자동 (미납자)</b>: 단축어 앱 → <b>자동화</b> → <b>+</b> → <b>시간</b> → 매월 8일 오전 10시 → <b>즉시 실행</b></li>
+                <li><b>매월 자동 (미납자)</b>: 단축어 앱 → <b>자동화</b> → <b>+</b> → <b>시간</b> → 매월 <b>1·5·8·15·22·29일</b> 오전 10시 → <b>즉시 실행</b><br>
+                  단축어는 하나만 만들고, 시간 자동화만 위 6날짜에 복제해 두면 돼요.</li>
                 <li>동작 <b>URL의 콘텐츠 가져오기</b> → 주소에 <b>미납자 Endpoint</b>, 방법 <b>POST</b>, 요청 본문 <b>JSON</b> 에 <b>미납자 본문</b> 복사, 헤더에 <b>apikey</b>·<b>Content-Type: application/json</b></li>
                 <li><b>사전 값 가져오기</b>로 <b>targets</b> 를 꺼내 <b>목록 반복</b> → 안에서 <b>문자 보내기</b> (받는 사람 = 반복 항목 <b>phone</b>, 내용 = 반복 항목 <b>message</b>)</li>
                 <li><b>공지 자동</b>: 같은 방식으로 <b>공지 Endpoint</b> 를 부르면 아직 안 보낸 최신 공지와 받는 사람이 와요. 반복해서 문자를 보낸 뒤 <b>발송표시 Endpoint</b> 에 <b>p_token</b>·<b>p_notice_id</b> 를 보내면 다시 보내지 않아요.</li>
               </ol>
+              <p class="hint">미납자 본문에는 <b>p_token</b> 만 넣어요 — 연·월을 넣지 않으면 부른 날짜(1일·5일·8일·15일·22일·29일)의 연·월과 그날에 맞는 문구가 자동으로 들어갑니다.
+                이 달 회비를 다 낸 회원에게는 가지 않고, 지난달까지 미납이 있으면 <b>미납한 달의 회비 + 벌금 누계</b>를 한 통에 모아 보냅니다. (2027년 1월부터 집계 · 2026년은 보내지 않아요)</p>
               <p class="hint">보내는 사람은 아이폰 문자앱이에요 (요금은 통신사 문자 요금 그대로). 장부는 문구와 받는 사람만 만들어 주고, 실제 발송은 단축어가 합니다.
                 공지의 받는 사람은 공지를 쓸 때 고른 인원이에요 — 고르지 않으면 전체에게 나갑니다.</p>
             </div>
@@ -508,9 +514,9 @@
 <script src="vendor/supabase-js-2.120.0.js"></script>
 <script src="vendor/exceljs.min.js"></script>
 <script src="config.js"></script>
-<script src="core.js?v=8"></script>
-<script src="store.js?v=8"></script>
-<script src="xlsx.js?v=8"></script>
-<script src="app.js?v=8"></script>
+<script src="core.js?v=9"></script>
+<script src="store.js?v=9"></script>
+<script src="xlsx.js?v=9"></script>
+<script src="app.js?v=9"></script>
 </body>
 </html>

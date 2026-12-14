@@ -162,6 +162,8 @@
       refDate: (st && st.ref_date) ? String(st.ref_date).slice(0, 10) : '',
       /* 모임 이름 (v5). 칸이 없으면 앱이 기본 이름을 쓴다. */
       title: (st && st.title !== null && st.title !== undefined) ? String(st.title) : '',
+      /* 남겨 둘 연도 (v6 extra_years). 칸이 없으면 null */
+      extraYears: (st && st.extra_years !== null && st.extra_years !== undefined) ? st.extra_years : null,
       rule: ruleFromRow(st)
     };
 

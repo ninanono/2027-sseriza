@@ -74,6 +74,9 @@
      1~7일 0원 / 8~14일 1단위 / 15~21일 2단위 / 22~28일 3단위 / 29일 이후·미납 4단위
      경과일 = 기준일 - 그 달 1일  → 8일이 되면 7, 15일이 되면 14 …
 
+     이 기본값은 바꾸지 않는다(사용자가 정한 규칙). 자동 문자도 같은 날짜
+     (1일 · 5일 · 8일 · 15일 · 22일 · 29일)에 나간다 — smsSchedule() 참고.
+
      관리자가 [기본 설정 · 명단]에서 규칙을 바꿀 수 있다.
        rule = { dueDay: 5, graceDay: 7, tiers: [{fromDay: 8, units: 1}, …] }
        · dueDay  : 납부 기한 일 (이날까지 내면 0원)
@@ -210,6 +213,9 @@
     var expenses = input.expenses || [];
     var txns = input.txns || [];
     var rule = normRule(input.rule);
+    /* 시작 전 해(기준 연도보다 앞선 해) — 12월만 기록용으로 열고 벌금은 매기지 않는다.
+       2026년 12월 입금을 기록해 2027년 기초 이월로 넘기기 위한 것이다. */
+    var preStart = !!input.preStart;
 
     /* 지출을 월별로 모은다 (그 해 · 집계 시작 월 이후만) */
     var expByMonth = {};
@@ -277,7 +283,7 @@
         var grp = txnIn[payKey(year, m, i)] || null;
         var derived = !!(grp && grp.count);
         var day = derived ? grp.maxDay : payDay;
-        var units = excluded ? 0 : penaltyUnits(day, elapsed, rule);
+        var units = (excluded || preStart) ? 0 : penaltyUnits(day, elapsed, rule);
         var penalty = units * unit;
         var total = excluded ? 0 : fee + penalty;
         var autoPaid = (day === null) ? 0 : total;
@@ -296,6 +302,7 @@
         else if (elapsed < 0) status = 'planned';
         else if (day === null) status = (inGraceWindow(elapsed, rule) ? 'unpaid_soon' : 'unpaid');
         else if (actual < total) status = 'partial';
+        else if (preStart) status = 'ontime';      /* 시작 전 해는 벌금을 매기지 않는다 */
         else status = penaltyStage(day, elapsed, rule);
 
         if (status === 'ontime' || status === 'grace' || status === 'late' || status === 'partial') {
@@ -387,6 +394,7 @@
       rule: rule,
       title: String(input.title || ''),
       baseCarry: baseCarry,
+      preStart: preStart,
       refDate: ref.y + '-' + pad2(ref.m) + '-' + pad2(ref.d),
       ref: ref,
       refYear: ref.y,
@@ -459,7 +467,12 @@
     return Object.keys(seen).map(Number).sort(function (a, b) { return a - b; });
   }
 
-  /* 보기 연도의 장부를 만든다 (기준 연도 → 보기 연도 연쇄 이월) */
+  /* 보기 연도의 장부를 만든다 (기준 연도 → 보기 연도 연쇄 이월)
+
+     기준 연도(장부 시작)보다 앞선 해에 기록이 있거나 extraYears 에 들어 있으면
+     그 해부터 이어서 계산한다. 예) 2027년 1월 시작 장부에서 2026년 12월에 들어온
+     회비는 2026년 12월 탭에 기록되고, 2026년 말 잔액이 2027년 기초 이월이 된다.
+     시작 전 해는 12월만 열어 두고(기록용) 벌금은 매기지 않는다(preStart). */
   function buildYearForView(input, viewYear) {
     input = input || {};
     var base = okYear(input.year);
@@ -467,22 +480,39 @@
     var target = okYear(viewYear);
     if (target === null) target = base;
 
-    if (target === base) return buildYear(input);
+    /* 기준 연도보다 앞선 해 찾기 (extraYears · 기록이 있는 해) */
+    var first = base;
+    function noteYear(y) {
+      var v = okYear(y);
+      if (v !== null && v < base && v < first) first = v;
+    }
+    (input.extraYears || []).forEach(noteYear);
+    (input.years || []).forEach(noteYear);
+    Object.keys(input.payments || {}).forEach(function (k) {
+      var m = /^(\d{4})_/.exec(String(k));
+      if (m) noteYear(+m[1]);
+    });
+    (input.expenses || []).forEach(function (x) { var p = parseISO(x && x.date); if (p) noteYear(p.y); });
+    (input.txns || []).forEach(function (t) { var p = parseISO(t && t.date); if (p) noteYear(p.y); });
 
-    /* 기준 연도보다 앞: 그 해 기록만 (기초 이월 0) */
-    if (target < base) {
+    if (target === base && first === base) return buildYear(input);
+
+    /* 이어 계산할 수 있는 가장 이른 해보다 더 과거: 그 해 기록만 따로 본다 */
+    if (target < first) {
       return buildYear(assign({}, input, { year: target, startMonth: 1, baseCarry: 0 }));
     }
 
-    /* 기준 연도보다 뒤: 해마다 12월 말 잔액을 다음 해로 넘긴다 */
+    /* start(가장 이른 해) → target 으로 해마다 12월 말 잔액을 다음 해로 넘긴다 */
+    var from = Math.min(first, target);
     var carry = num(input.baseCarry, 0);
     var view = null;
     var guard = 0;
-    for (var y = base; y <= target && guard < YEAR_SPAN_MAX; y++) {
+    for (var y = from; y <= target && guard < YEAR_SPAN_MAX; y++) {
       view = buildYear(assign({}, input, {
         year: y,
-        startMonth: y === base ? clampMonth(input.startMonth, 1) : 1,
-        baseCarry: carry
+        startMonth: y < base ? 12 : (y === base ? clampMonth(input.startMonth, 1) : 1),
+        baseCarry: carry,
+        preStart: y < base
       }));
       carry = view.yearEnd;
       guard++;
@@ -613,6 +643,50 @@
     var p = parseISO(iso);
     if (!p) return iso || '';
     return p.m + '월 ' + p.d + '일';
+  }
+
+  /* ---------- 자동 문자 날짜 ----------
+     기본 규칙(기한 5일 · 유예 7일 · 연체 8/15/22/29일)이면
+       1일(입금날) · 5일(입금 마지막 날) · 8일·15일·22일·29일(벌금 1~4단위)
+     규칙을 바꾸면 그 기한·구간 날짜로 바뀐다. */
+
+  var SMS_DAYS_DEFAULT = [1, 5, 8, 15, 22, 29];
+
+  function wonShort(n) {
+    var v = Math.round(num(n, 0));
+    if (v >= 10000 && v % 10000 === 0) return (v / 10000) + '만 원';
+    return fmt(v) + '원';
+  }
+
+  function smsSchedule(rule, unit) {
+    var r = normRule(rule);
+    var u = Math.max(0, num(unit, 10000));
+    var days = [1, r.dueDay];
+    r.tiers.forEach(function (t) { days.push(t.fromDay); });
+    days.sort(function (a, b) { return a - b; });
+    var out = [];
+    for (var i = 0; i < days.length; i++) {
+      var d = Math.round(days[i]);
+      if (!(d >= 1 && d <= 31) || out.some(function (x) { return x.day === d; })) continue;
+      var units = d > r.dueDay ? penaltyUnits(d, 999, r) : 0;
+      var label;
+      if (d === 1) label = '입금날';
+      else if (d === r.dueDay) label = '입금 마지막 날';
+      else if (units > 0) label = '벌금 ' + wonShort(units * u);
+      else label = '회비 안내';
+      out.push({ day: d, units: units, label: label });
+    }
+    return out;
+  }
+
+  function smsScheduleDays(rule) {
+    return smsSchedule(rule, 10000).map(function (x) { return x.day; });
+  }
+
+  function smsScheduleText(rule, unit) {
+    return smsSchedule(rule, unit).map(function (x) {
+      return x.day + '일(' + x.label + ')';
+    }).join(' · ');
   }
 
   /* ---------- CSV ---------- */
@@ -2041,6 +2115,10 @@
     inGraceWindow: inGraceWindow,
     smsText: smsText,
     smsTargets: smsTargets,
+    SMS_DAYS_DEFAULT: SMS_DAYS_DEFAULT,
+    smsSchedule: smsSchedule,
+    smsScheduleDays: smsScheduleDays,
+    smsScheduleText: smsScheduleText,
     payKey: payKey,
     buildYear: buildYear,
     buildYearForView: buildYearForView,
