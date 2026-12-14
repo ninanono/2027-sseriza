@@ -128,6 +128,19 @@
 
   function looksUrl(u) { return /^https?:\/\/[^\s]+$/i.test(u); }
 
+  /* ---------- 입장 비밀번호 (v8) ----------
+     비밀번호 확인은 언제나 서버(RPC verify_and_load_ledger)에서 한다.
+     브라우저에는 '서버가 맞다고 한 비밀번호'만 남겨 두고, 관리자가 비밀번호를
+     바꾸면 다음 확인에서 틀린 값이 되어 자동으로 지워진다(입장 화면으로 돌아간다). */
+  var PASS_KEY = 'moim_dues_passcode_v8';
+
+  function passStoreKey(url) {
+    var m = /^https?:\/\/([^\/\s]+)/i.exec(String(url || ''));
+    return PASS_KEY + (m ? ':' + m[1] : '');
+  }
+
+  function hasOwn(o, k) { return !!o && Object.prototype.hasOwnProperty.call(o, k); }
+
   /* ---------- 오류 문구 (사용자가 읽을 수 있게) ---------- */
   function errText(e) {
     if (!e) return '알 수 없는 오류가 났어요';
@@ -288,7 +301,12 @@
 
     var session = null;
     var channel = null;
+    var channelKind = '';        /* 'ping'(v8) | 'tables'(v8 전) */
+    var resubTimer = null;
     var reloadTimer = null;
+    var passStore = passStoreKey(url);
+    var passcode = readPass();
+    var gateMode = false;        /* 서버 입장 비밀번호(RPC)를 쓰는 DB 인가 */
     var txnsSupported = false;
     var txnsKnown = false;
     var noticesSupported = false;
@@ -300,6 +318,74 @@
 
     function emitAuth() {
       if (hooks.onAuth) hooks.onAuth(!!session, (session && session.user && session.user.email) || '');
+    }
+
+    /* ---------- 입장 비밀번호 (v8) ---------- */
+
+    function readPass() {
+      try { return String(root.localStorage.getItem(passStore) || ''); } catch (e) { return ''; }
+    }
+
+    function writePass(p) {
+      passcode = String(p == null ? '' : p);
+      try {
+        if (passcode) root.localStorage.setItem(passStore, passcode);
+        else root.localStorage.removeItem(passStore);
+      } catch (e) { /* 저장 못 하는 브라우저 — 이번 화면에서만 기억한다 */ }
+    }
+
+    function jsonRow(d) {
+      if (Array.isArray(d)) return d[0] || null;
+      return d || null;
+    }
+
+    /* 서버에 비밀번호를 물어본다.
+       { gate:false }            → v8 SQL 을 아직 안 만든 DB (예전처럼 표를 읽는다)
+       { gate:true, ok:true }    → 장부 JSON
+       { gate:true, ok:false }   → 비밀번호가 틀리거나 아직 설정 전 */
+    function verify(p) {
+      if (typeof client.rpc !== 'function') return Promise.resolve({ gate: false });
+      var req;
+      try {
+        req = client.rpc('verify_and_load_ledger', { p_passcode: String(p == null ? '' : p) });
+      } catch (e) {
+        return Promise.resolve({ gate: false });
+      }
+      return Promise.resolve(req).then(function (r) {
+        if (r && r.error) {
+          if (isMissingFunction(r.error)) return { gate: false };
+          throw r.error;
+        }
+        var d = jsonRow(r && r.data);
+        if (!d || typeof d !== 'object') return { gate: true, ok: false, error: 'invalid_passcode' };
+        if (d.ok === true) return { gate: true, ok: true, data: d };
+        return { gate: true, ok: false, error: String(d.error || 'invalid_passcode') };
+      });
+    }
+
+    /* verify_and_load_ledger 가 돌려준 JSON → 장부 상태 */
+    function stateFromLedger(d) {
+      var rows = {
+        settings: Array.isArray(d.settings) ? d.settings : [],
+        members: Array.isArray(d.members) ? d.members : [],
+        payments: Array.isArray(d.payments) ? d.payments : [],
+        expenses: Array.isArray(d.expenses) ? d.expenses : [],
+        txns: Array.isArray(d.transactions) ? d.transactions : [],
+        notices: Array.isArray(d.notices) ? d.notices : [],
+        contacts: []                     /* 전화번호는 관리자만 (RPC get_member_contacts) */
+      };
+      /* v8 은 v7 뒤에 실행되므로 면제·개별 회비·원장·공지는 모두 있다 */
+      exemptSupported = true;
+      feeSupported = true;
+      txnsSupported = true;
+      txnsKnown = true;
+      noticesSupported = true;
+      contactsSupported = false;
+      var stRow = rows.settings[0] || null;
+      titleSupported = hasOwn(stRow, 'title');
+      ruleSupported = hasOwn(stRow, 'due_day') || hasOwn(stRow, 'grace_day') || hasOwn(stRow, 'tiers');
+      if (hooks.onCapability) hooks.onCapability(txnsSupported, txnsKnown);
+      return toState(rows);
     }
 
     function check(r) {
@@ -333,7 +419,7 @@
       }, function () { return { exempt: false, customFee: false }; });
     }
 
-    function load() {
+    function loadTables() {
       var txReq;
       try {
         txReq = client.from(T.txns).select('*').order('tx_date', { ascending: true });
@@ -962,6 +1048,90 @@
       });
     }
 
+    /* ---------- 읽기 ----------
+       · 관리자 로그인 상태 → 표를 직접 (authenticated 권한)
+       · 아니면 → 서버 입장 비밀번호 확인(RPC)으로만 장부를 받는다
+       · v8 SQL 을 아직 안 만든 DB → 예전처럼 표를 직접 읽는다 */
+    function passRequired(msg) {
+      var e = new Error(msg || '입장 비밀번호가 필요해요');
+      e.code = 'passcode_required';
+      return e;
+    }
+
+    function load() {
+      if (session) return loadTables();
+
+      if (passcode) {
+        return verify(passcode).then(function (res) {
+          if (!res.gate) { gateMode = false; return loadTables(); }
+          gateMode = true;
+          if (res.ok) return stateFromLedger(res.data);
+          /* 관리자가 비밀번호를 바꿨다 → 이 기기의 옛 비밀번호는 버린다 */
+          writePass('');
+          var e = new Error('입장 비밀번호가 바뀌었어요');
+          e.code = 'locked';
+          throw e;
+        });
+      }
+
+      /* 저장된 비밀번호가 없다 — v8 DB 인지 먼저 확인한다 */
+      return verify('').then(function (res) {
+        if (!res.gate) { gateMode = false; return loadTables(); }
+        gateMode = true;
+        /* 관리자가 입장 비밀번호를 껐다 → 비밀번호 없이 바로 연다 */
+        if (res.ok) { writePass(''); return stateFromLedger(res.data); }
+        throw passRequired();
+      });
+    }
+
+    /* 입장 화면에서 부른다. 성공하면 그 비밀번호를 이 기기에 저장한다. */
+    function unlock(p) {
+      var v = String(p == null ? '' : p);
+      if (!v) return Promise.resolve({ ok: false, error: 'invalid_passcode' });
+      return verify(v).then(function (res) {
+        if (!res.gate) return { ok: false, error: 'gate_missing' };
+        if (!res.ok) {
+          /* 틀린 비밀번호는 저장하지 않는다 */
+          return { ok: false, error: res.error || 'invalid_passcode' };
+        }
+        gateMode = true;
+        /* 비밀번호를 껐으면 저장할 것이 없다 */
+        writePass(res.data && res.data.gated === false ? '' : v);
+        return { ok: true, data: stateFromLedger(res.data) };
+      });
+    }
+
+    /* 관리자: 입장 비밀번호 바꾸기 / 없애기 (서버 RPC)
+       · 6자 이상 문자열 → 그것으로 잠금
+       · 빈 값('')        → 입장 비밀번호 없애기 (누구나 열람) */
+    function setViewerPasscode(p) {
+      var no = needAdmin(); if (no) return no;
+      if (typeof client.rpc !== 'function') {
+        return Promise.reject(new Error('입장 비밀번호 변경은 Supabase에 v8 설정이 필요해요. SQL Editor에서 supabase-migrate-v8-passcode.sql 을 한 번 실행해 주세요.'));
+      }
+      var v = String(p == null ? '' : p).trim();
+      if (v && v.length < 6) return Promise.reject(new Error('입장 비밀번호는 6자 이상으로 정해 주세요'));
+      return client.rpc('set_viewer_passcode', { p_passcode: v }).then(function (r) {
+        if (r && r.error) {
+          if (isMissingFunction(r.error)) {
+            throw new Error('입장 비밀번호 변경은 Supabase에 v8 설정이 필요해요. SQL Editor에서 supabase-migrate-v8-passcode.sql 을 한 번 실행해 주세요.');
+          }
+          throw new Error(errText(r.error));
+        }
+        var d = jsonRow(r && r.data);
+        if (!d || d.ok !== true) {
+          var code = String((d && d.error) || '');
+          if (code === 'too_short') throw new Error('입장 비밀번호는 6자 이상으로 정해 주세요');
+          if (code === 'too_long') throw new Error('입장 비밀번호는 64자까지 쓸 수 있어요');
+          if (code === 'admin_only') throw new Error('관리자만 입장 비밀번호를 바꿀 수 있어요');
+          throw new Error('입장 비밀번호를 바꾸지 못했어요');
+        }
+        /* 이 기기에 저장된 옛 비밀번호는 버린다 (다음 열람 때 새로 묻는다) */
+        writePass('');
+        return { ok: true, enabled: d.enabled !== false };
+      });
+    }
+
     function scheduleReload() {
       clearTimeout(reloadTimer);
       reloadTimer = setTimeout(function () {
@@ -969,29 +1139,66 @@
       }, 220);
     }
 
+    /* 실시간 연결 — v8 이면 민감정보가 없는 핑 표만 본다 */
     function subscribe() {
-      if (channel || !client.channel) return;
-      channel = client.channel('moim-dues-live');
-      var tables = [T.settings, T.members, T.payments, T.expenses];
-      if (txnsSupported) tables = tables.concat([T.txns]);
-      if (noticesSupported) tables = tables.concat([T.notices]);
-      tables.forEach(function (t) {
-        channel = channel.on('postgres_changes', { event: '*', schema: 'public', table: t }, scheduleReload);
-      });
+      if (!client.channel) return;
+      var kind = gateMode ? 'ping' : 'tables';
+      if (channel && channelKind === kind) return;
+      if (channel) unsubscribe();
+
+      channelKind = kind;
+      channel = client.channel('moim-dues-live-' + kind);
+
+      if (kind === 'ping') {
+        channel = channel.on('postgres_changes', { event: '*', schema: 'public', table: 'moim_sync_ping' }, scheduleReload);
+      } else {
+        var tables = [T.settings, T.members, T.payments, T.expenses];
+        if (txnsSupported) tables = tables.concat([T.txns]);
+        if (noticesSupported) tables = tables.concat([T.notices]);
+        tables.forEach(function (t) {
+          channel = channel.on('postgres_changes', { event: '*', schema: 'public', table: t }, scheduleReload);
+        });
+      }
+
       channel.subscribe(function (status) {
         if (hooks.onStatus) hooks.onStatus(status);
+        /* 끊기면 조용히 다시 붙는다 (화면에는 '다시 연결하는 중' 만) */
+        if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') scheduleResubscribe();
       });
+    }
+
+    /* 끊긴 채로 남지 않게 채널을 새로 만든다 */
+    function resubscribe() {
+      clearTimeout(resubTimer);
+      resubTimer = null;
+      if (channel) unsubscribe();
+      subscribe();
+    }
+
+    function scheduleResubscribe() {
+      if (resubTimer) return;
+      resubTimer = setTimeout(function () {
+        resubTimer = null;
+        resubscribe();
+      }, 1500);
     }
 
     function unsubscribe() {
       try { if (channel) client.removeChannel(channel); } catch (e) {}
       channel = null;
+      channelKind = '';
     }
 
     return {
       mode: 'remote',
       reason: '',
       load: load,
+      unlock: unlock,
+      hasPasscode: function () { return !!passcode; },
+      forgetPasscode: function () { writePass(''); },
+      gateMode: function () { return gateMode; },
+      setViewerPasscode: setViewerPasscode,
+      resubscribe: resubscribe,
       startAuth: startAuth,
       signIn: signIn,
       signOut: signOut,
@@ -1070,6 +1277,12 @@
       mode: 'demo',
       reason: reason || 'config',
       load: function () { return Promise.resolve(JSON.parse(JSON.stringify(state))); },
+      unlock: function () { return Promise.resolve({ ok: false, error: 'demo' }); },
+      hasPasscode: function () { return false; },
+      forgetPasscode: function () {},
+      gateMode: function () { return false; },
+      setViewerPasscode: readOnly,
+      resubscribe: function () {},
       startAuth: function () { return Promise.resolve(null); },
       signIn: readOnly,
       signOut: function () { return Promise.resolve(null); },

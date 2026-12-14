@@ -69,6 +69,11 @@
     ocrUrls: [],
     ocrLib: null,
     loaded: false,
+    unlocked: false,        /* 입장 비밀번호(또는 관리자 로그인)를 통과했는가 */
+    booting: true,          /* 첫 데이터를 받는 중인가 — 그동안 본문은 숨긴다 */
+    gateBusy: false,
+    gateMsg: '',
+    reconnectAt: 0,         /* 마지막 재연결 시각 (visibilitychange 폭주 방지) */
     admin: false,
     email: '',
     nameDel: null,           /* 삭제 확인 중인 회원 idx */
@@ -304,6 +309,101 @@
     b.hidden = false;
   }
 
+  /* ---------------- 화면 상태 (로딩 · 입장 비밀번호) ----------------
+     · 데이터를 다 받기 전(S.booting)에는 본문(.app)을 통째로 숨기고 로딩 화면만 보여 준다
+       → 2026년·미납 0원 같은 틀린 기본값이 잠깐 보이지 않는다
+     · 입장 비밀번호를 통과하지 못하면(S.unlocked=false) 본문 대신 입장 화면만 보여 준다 */
+
+  function applyScreen() {
+    var boot = $('bootScreen');
+    var gate = $('gateScreen');
+    var body = document.body;
+    body.classList.toggle('booting', !!S.booting);
+    body.classList.toggle('locked', !S.unlocked);
+    if (boot) boot.hidden = !S.booting;
+    if (gate) gate.hidden = !(!S.booting && !S.unlocked);
+  }
+
+  /* 데이터 준비(로딩 완료 + 입장 비밀번호 통과) 전에는 내려받기·표를 쓰지 못한다 */
+  function dataReady() { return !!(S.loaded && S.unlocked && DB); }
+
+  function setExportEnabled() {
+    var ready = dataReady();
+    ['xlsx', 'json', 'csv1', 'csv2', 'csv3'].forEach(function (act) {
+      var el = document.querySelector('[data-act="' + act + '"]');
+      if (el) el.disabled = !ready;
+    });
+  }
+
+  function exportBlocked() {
+    if (dataReady()) return false;
+    toast('장부를 다 불러온 뒤에 내려받을 수 있어요');
+    return true;
+  }
+
+  function gateError(msg) {
+    S.gateMsg = msg || '';
+    var e = $('gateErr');
+    if (!e) return;
+    e.textContent = msg || '';
+    e.hidden = !msg;
+  }
+
+  function setGateBusy(busy) {
+    S.gateBusy = !!busy;
+    var b = $('gateSubmit');
+    if (b) { b.disabled = !!busy; b.textContent = busy ? '확인하는 중…' : '입장'; }
+    var i = $('gatePass');
+    if (i) i.disabled = !!busy;
+  }
+
+  function openGate(msg) {
+    S.booting = false;
+    S.unlocked = false;
+    S.loaded = false;
+    S.gateMsg = msg || '';
+    applyScreen();
+    gateError(msg);
+    setGateBusy(false);
+    var i = $('gatePass');
+    if (i) { i.value = ''; setTimeout(function () { try { i.focus(); } catch (e) {} }, 60); }
+  }
+
+  function closeGate() {
+    S.unlocked = true;
+    var g = $('gateScreen');
+    if (g) g.hidden = true;
+    document.body.classList.remove('locked');
+    gateError('');
+  }
+
+  function submitGate(e) {
+    if (e) e.preventDefault();
+    if (S.gateBusy) return;
+    if (!DB || DB.mode !== 'remote') return;
+    var p = $('gatePass') ? String($('gatePass').value || '') : '';
+    if (!p.trim()) { gateError('입장 비밀번호를 넣어 주세요'); return; }
+    setGateBusy(true);
+    gateError('');
+    DB.unlock(p).then(function (res) {
+      if (!res || !res.ok) {
+        var code = res && res.error;
+        gateError(code === 'gate_missing' || code === 'not_configured'
+          ? '서버에 입장 비밀번호 설정이 아직 없어요. Supabase SQL Editor에서 supabase-migrate-v8-passcode.sql 을 실행해 주세요.'
+          : '입장 비밀번호가 맞지 않아요');
+        setGateBusy(false);
+        return null;
+      }
+      return refreshAll(true).then(function () {
+        setGateBusy(false);
+        toast('장부를 열었어요');
+      });
+    }).catch(function (err) {
+      setGateBusy(false);
+      gateError(window.MoimBackend.errText(err));
+    });
+  }
+
   /* ---------------- 그리기 ---------------- */
 
   function render(opts) {
@@ -322,6 +422,8 @@
     renderExpenses(v);
     renderMember(v);
     applyLock();
+    setExportEnabled();
+    applyScreen();
   }
 
   /* ---------------- 연도 선택 바 ---------------- */
@@ -586,6 +688,8 @@
         var dayTxt;
         if (v.preStart) dayTxt = r.day === null ? '—' : r.day + '일';
         else if (r.status === 'exempt') dayTxt = r.day === null ? '면제' : r.day + '일';
+        /* 아직 시작 전인 달은 '미납'이 아니라 '예정' — 미납으로 세지 않는다 */
+        else if (r.status === 'planned') dayTxt = r.day === null ? '—' : r.day + '일';
         else dayTxt = r.day === null ? '미납' : r.day + '일';
         var stLabel = v.preStart ? (r.day === null ? '기록' : '입금') : r.statusLabel;
         return '<div class="mrow' + (open ? ' open' : '') + (admin ? '' : ' ro') + '" data-row="' + r.index + '">' +
@@ -937,6 +1041,9 @@
     }
     box.innerHTML = html;
     renderPhoneNote();
+
+    /* 개별 회비 안내문은 실제 칸(admin && feeOk)이 보일 때만 */
+    if ($('feeNote')) $('feeNote').hidden = !(admin && S.feeOk);
 
     var add = $('memAddRow');
     if (add) {
@@ -1510,6 +1617,7 @@
     if (mig) mig.hidden = !(admin && DB && DB.mode === 'remote' && !S.txnsOk);
 
     $('setLockNote').hidden = admin;
+    if ($('viewerPassBox')) $('viewerPassBox').hidden = !admin;
     $('refToday').hidden = !admin;
     $('fileImp').disabled = !admin;
     if ($('fileImpLabel')) $('fileImpLabel').hidden = !admin;
@@ -1520,6 +1628,58 @@
     if ($('noticeComposer')) $('noticeComposer').hidden = !(admin && S.noticesOk);
     if ($('smsSendBox')) $('smsSendBox').hidden = !admin;
     renderPhoneNote();
+  }
+
+  /* 관리자: 입장 비밀번호 바꾸기 (v8 · 서버 RPC) */
+  function saveViewerPass() {
+    if (!isAdmin()) { toast('관리자만 입장 비밀번호를 바꿀 수 있어요'); return; }
+    if (!DB || !DB.setViewerPasscode) return;
+    var inp = $('inViewerPass');
+    var p = String(inp ? inp.value : '').trim();
+    if (p.length < 6) { toast('입장 비밀번호는 6자 이상으로 정해 주세요'); return; }
+    var btn = $('btnPassSave');
+    if (btn) { btn.disabled = true; btn.textContent = '바꾸는 중…'; }
+    DB.setViewerPasscode(p).then(function (res) {
+      if (inp) inp.value = '';
+      var on = !(res && res.enabled === false);
+      toast(on ? '입장 비밀번호를 바꿨어요 — 예전 비밀번호를 저장한 기기는 다시 묻습니다'
+               : '입장 비밀번호를 껐습니다 — 이제 누구나 열람할 수 있어요');
+      if ($('viewerPassNote')) {
+        $('viewerPassNote').textContent = on
+          ? '바뀌었어요. 예전 비밀번호를 저장한 기기는 자동으로 잠기고 새 비밀번호를 묻습니다.'
+          : '지금은 입장 비밀번호가 꺼져 있어요. 다시 정하면 그때부터 잠깁니다.';
+      }
+      if ($('passOffBox')) $('passOffBox').hidden = true;
+    }).catch(function (err) {
+      toast('바꾸지 못했어요 — ' + window.MoimBackend.errText(err));
+    }).then(function () {
+      if (btn) { btn.disabled = false; btn.textContent = '입장 비밀번호 바꾸기'; }
+    });
+  }
+
+  /* 관리자: 입장 비밀번호 없애기 — 한 번 더 묻고 꿴다 */
+  function askClearViewerPass() {
+    if (!isAdmin()) { toast('관리자만 입장 비밀번호를 바꿀 수 있어요'); return; }
+    if ($('passOffBox')) $('passOffBox').hidden = false;
+  }
+
+  function clearViewerPass() {
+    if (!isAdmin()) return;
+    if (!DB || !DB.setViewerPasscode) return;
+    var btn = $('btnPassOffOk');
+    if (btn) { btn.disabled = true; btn.textContent = '끄는 중…'; }
+    DB.setViewerPasscode('').then(function () {
+      if ($('inViewerPass')) $('inViewerPass').value = '';
+      toast('입장 비밀번호를 껐습니다 — 이제 누구나 열람할 수 있어요');
+      if ($('viewerPassNote')) {
+        $('viewerPassNote').textContent = '지금은 입장 비밀번호가 꺼져 있어요. 다시 정하면 그때부터 잠깁니다.';
+      }
+      if ($('passOffBox')) $('passOffBox').hidden = true;
+    }).catch(function (err) {
+      toast('끄지 못했어요 — ' + window.MoimBackend.errText(err));
+    }).then(function () {
+      if (btn) { btn.disabled = false; btn.textContent = '비밀번호 없애기'; }
+    });
   }
 
   /* ---------------- 관리자 로그인 ---------------- */
@@ -1627,6 +1787,10 @@
         resetSms();           /* 로그아웃하면 토큰을 화면에서 지운다 */
       }
       render({ settings: true, names: true });
+      /* 로그아웃했는데 이 기기에 입장 비밀번호가 없으면 다시 잠근다 */
+      if (!admin && DB && DB.mode === 'remote' && !(DB.hasPasscode && DB.hasPasscode())) {
+        openGate('');
+      }
     } else {
       applyLock();
     }
@@ -1644,18 +1808,49 @@
     if (!DB) return Promise.resolve();
     return DB.load().then(function (data) {
       var keep = settingsFocused();
+      S.unlocked = true;
+      S.booting = false;
+      closeGate();
       applyData(data);
+      showBootDone();
       render({ settings: !keep });
       showErr('');
       setStatus('ok', '최신 상태 · ' + clock());
       return true;
     }).catch(function (err) {
+      if (isLockError(err)) { lockByPasscode(err); throw err; }
       var msg = window.MoimBackend.errText(err);
+      S.booting = false;
+      applyScreen();
       setStatus('err', '불러오지 못했어요');
       showErr(msg);
       if (!quiet) toast('불러오지 못했어요 — ' + msg);
       throw err;
     });
+  }
+
+  /* 입장 비밀번호가 필요한/바뀜 상태 */
+  function isLockError(err) {
+    var code = err && err.code;
+    return code === 'passcode_required' || code === 'locked';
+  }
+
+  function lockByPasscode(err) {
+    var changed = !!(err && err.code === 'locked');
+    S.openIdx = null;
+    S.expEdit = null;
+    S.delId = null;
+    clearPhonesAndSms();
+    openGate(changed ? '입장 비밀번호가 바뀌었어요. 새 비밀번호를 넣어 주세요.' : '');
+    setStatus('ok', changed ? '입장 비밀번호가 바뀌었어요' : '입장 비밀번호가 필요해요');
+    showErr('');
+  }
+
+  function showBootDone() {
+    S.booting = false;
+    var b = $('bootScreen');
+    if (b) b.hidden = true;
+    document.body.classList.remove('booting');
   }
 
   function clock() {
@@ -1665,6 +1860,7 @@
 
   function handleRemoteData() {
     if (!DB || DB.mode !== 'remote') return;
+    if (!S.unlocked) return;
     DB.load().then(function (data) {
       var keep = settingsFocused();
       applyData(data);
@@ -1673,6 +1869,7 @@
       setStatus('live', '실시간 연결됨 · ' + clock());
       if (Date.now() >= quietUntil) toast('다른 사람이 수정했어요 — 최신 상태로 맞췄어요');
     }).catch(function (err) {
+      if (isLockError(err)) { lockByPasscode(err); return; }
       setStatus('err', '새로 고치지 못했어요');
       showErr(window.MoimBackend.errText(err));
     });
@@ -1680,8 +1877,52 @@
 
   function handleStatus(status) {
     if (status === 'SUBSCRIBED') setStatus('live', '실시간 연결됨 · ' + clock());
-    else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') setStatus('err', '실시간 연결이 끊겼어요 · 새로고침을 눌러 주세요');
-    else if (status === 'CLOSED') setStatus('ok', '실시간 연결이 닫혔어요');
+    else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') setStatus('err', '실시간 연결을 다시 붙이는 중…');
+    else if (status === 'CLOSED') setStatus('ok', '실시간 연결을 다시 붙이는 중…');
+  }
+
+  /* ---------- 뒤로가기(bfcache) · 앱 전환 복귀 · 네트워크 복구 ----------
+     실시간 연결이 끊긴 채 남지 않게 채널을 다시 붙이고 최신 장부를 다시 받는다. */
+  var reconnectTimer = null;
+
+  function reconnectNow(why) {
+    if (!DB || DB.mode !== 'remote') return;
+    if (!S.unlocked) return;
+    if (reconnectTimer) return;
+    S.reconnectAt = Date.now();
+    reconnectTimer = setTimeout(function () {
+      reconnectTimer = null;
+      if (DB.resubscribe) DB.resubscribe();
+      setStatus('live', '다시 연결하는 중…');
+      refreshAll(true).then(function () {
+        setStatus('live', '실시간 연결됨 · ' + clock());
+        if (why === 'back') toast('최신 상태로 맞췄어요');
+      }).catch(function () {});
+    }, 120);
+  }
+
+  function bindReconnect() {
+    /* 모바일 사파리 뒤로가기 — 페이지가 캐시(bfcache)에서 되살아난 때 */
+    window.addEventListener('pageshow', function (e) {
+      if (!e || !e.persisted) return;
+      if (S.unlocked) reconnectNow('back');
+      else if (DB && DB.mode === 'remote' && DB.hasPasscode && !DB.hasPasscode()) openGate('');
+    });
+
+    /* 다른 앱/탭을 다녀와 다시 보일 때 */
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState !== 'visible') return;
+      if (!S.unlocked) return;
+      if (Date.now() - (S.reconnectAt || 0) < 3000) return;
+      reconnectNow('visible');
+    });
+
+    /* 인터넷이 끊겼다 돌아왔을 때 */
+    window.addEventListener('online', function () {
+      reconnectNow('online');
+    });
+
+    /* 화면이 다시 보일 때는 visibilitychange 가 이미 처리한다 */
   }
 
   function persist(promise, okMsg) {
@@ -3155,6 +3396,10 @@
 
   function onAction(act, el) {
     var i = el.dataset.i !== undefined ? parseInt(el.dataset.i, 10) : null;
+    /* 내려받기는 장부를 다 받고 입장 비밀번호를 통과한 뒤에만 */
+    if (act === 'json' || act === 'csv1' || act === 'csv2' || act === 'csv3' || act === 'xlsx') {
+      if (exportBlocked()) return;
+    }
     switch (act) {
       case 'tab': setTab(el.dataset.tab); break;
       case 'gear':
@@ -3306,6 +3551,12 @@
       case 'csv2': csvPayments(); break;
       case 'csv3': csvExpenses(); break;
       case 'xlsx': exportXlsx(); break;
+      case 'passsave': saveViewerPass(); break;
+      case 'passclear': askClearViewerPass(); break;
+      case 'passclearok': clearViewerPass(); break;
+      case 'passclearcancel':
+        if ($('passOffBox')) $('passOffBox').hidden = true;
+        break;
 
       /* ---------- 개인별 내역 ---------- */
       case 'mem':
@@ -3517,6 +3768,7 @@
     }
 
     $('loginForm').addEventListener('submit', doLogin);
+    if ($('gateForm')) $('gateForm').addEventListener('submit', submitGate);
     $('loginModal').addEventListener('click', function (e) {
       if (e.target === $('loginModal')) closeLogin();
     });
@@ -3537,10 +3789,14 @@
     S.refAuto = true;
     applyData(emptyState());
     S.loaded = false;
+    S.unlocked = false;
+    S.booting = true;
     /* 빈 상태(2026년 12월)가 보는 연도를 잡아 두지 않게 비운다.
        실제 장부(서버)를 받으면 그 해(예: 2027)를 기준으로 시작한다. */
     S.viewYear = 0;
     bindEvents();
+    bindReconnect();
+    applyScreen();
 
     DB = window.MoimBackend.create({
       onAuth: handleAuth,
@@ -3548,32 +3804,17 @@
       onStatus: handleStatus
     });
 
-    render({ settings: true });
+    /* 데이터를 받기 전에는 아무것도 그리지 않는다 — 틀린 기본값(2026년·미납 0원)이
+       잠깐 보이지 않게 로딩 화면만 보여 준다. */
     setStatus('connecting', DB.mode === 'demo' ? '미리보기 모드' : '불러오는 중…');
 
     var start = DB.startAuth ? DB.startAuth() : Promise.resolve(null);
     start.then(function () {
       return DB.load();
     }).then(function (data) {
-      applyData(data);
-      S.month = view().focusMonth;
-      render({ settings: true });
-      showErr('');
-      if (DB.mode === 'remote') {
-        DB.subscribe();
-        setStatus('live', '실시간 연결됨 · ' + clock());
-        if (DB.initError) showErr(DB.initError);
-      } else {
-        setStatus('', '미리보기 · 샘플 데이터');
-      }
+      openAfterLoad(data);
     }).catch(function (err) {
-      var msg = window.MoimBackend.errText(err);
-      var missing = msg.indexOf('표가 아직 없어요') >= 0;
-      S.loaded = true;
-      applyData(missing ? window.MoimBackend.demoState() : emptyState());
-      render({ settings: true });
-      setStatus('err', missing ? 'Supabase 설정이 필요해요' : '불러오지 못했어요');
-      showErr(missing ? msg + ' 지금 보이는 숫자는 샘플이에요.' : msg);
+      handleLoadError(err);
     });
 
     if ('serviceWorker' in navigator && location.protocol !== 'file:') {
@@ -3596,6 +3837,15 @@
       notices: function () { return (S.notices || []).slice(); },
       contacts: function () { return S.contacts; },
       noticeTargets: function () { return selAll(S.noticeSel); },
+      gate: function () {
+        return {
+          unlocked: !!S.unlocked, loaded: !!S.loaded, booting: !!S.booting,
+          hasPasscode: !!(DB && DB.hasPasscode && DB.hasPasscode()),
+          gateMode: !!(DB && DB.gateMode && DB.gateMode())
+        };
+      },
+      unlock: function (p) { return DB && DB.unlock ? DB.unlock(p) : Promise.resolve({ ok: false }); },
+      reconnect: function (why) { reconnectNow(why || 'test'); },
       sms: function () {
         var st = smsState(view());
         var phones = st.list.map(function (x) { return x.phone; });
@@ -3606,6 +3856,40 @@
         };
       }
     };
+  }
+
+  /* 첫 데이터를 받은 뒤 */
+  function openAfterLoad(data) {
+    S.unlocked = true;
+    S.booting = false;
+    closeGate();
+    applyData(data);
+    S.month = view().focusMonth;
+    syncFormDates();          /* 지출·입출금 기본 날짜를 보고 있는 연도에 맞춘다 */
+    render({ settings: true });
+    showBootDone();
+    showErr('');
+    if (DB.mode === 'remote') {
+      DB.subscribe();
+      setStatus('live', '실시간 연결됨 · ' + clock());
+      if (DB.initError) showErr(DB.initError);
+    } else {
+      setStatus('', '미리보기 · 샘플 데이터');
+    }
+  }
+
+  /* 첫 데이터를 못 받았을 때 (잠김 · 오류) */
+  function handleLoadError(err) {
+    if (isLockError(err)) { lockByPasscode(err); return; }
+    var msg = window.MoimBackend.errText(err);
+    var missing = msg.indexOf('표가 아직 없어요') >= 0;
+    S.unlocked = true;      /* 오류·샘플 안내는 보여 준다 (장부 데이터는 없음) */
+    S.booting = false;
+    applyData(missing ? window.MoimBackend.demoState() : emptyState());
+    render({ settings: true });
+    showBootDone();
+    setStatus('err', missing ? 'Supabase 설정이 필요해요' : '불러오지 못했어요');
+    showErr(missing ? msg + ' 지금 보이는 숫자는 샘플이에요.' : msg);
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);

@@ -47,6 +47,14 @@
     ]
   };
 
+  /* v8 — 입장 비밀번호(서버에서만 확인) · 실시간 핑 표
+     실제 SQL 은 sha256(솔트)로 비교하지만, 테스트에서는 같은 규칙(맞을 때만 통과)만 흉내 낸다. */
+  var GATE = { passcode: 'sseriza@2027', enabled: true };   /* 기본 입장 비밀번호 */
+  var gateOn = true;                               /* v8 SQL 이 있는 DB (dropGate 로 끌 수 있다) */
+  var gateTable = [{ id: 1, updated_at: '2026-12-15T00:00:00Z' }];
+  DB.moim_sync_ping = gateTable;                   /* 핑 표 (anon 읽기 허용) */
+  var loadDelay = 0;                               /* 로딩 화면 시험용 지연(ms) */
+
   /* v5 를 아직 안 만든 DB 흉내용 */
   var v5Off = false;
   /* v7(exempt · custom_fee)을 아직 안 만든 DB 흉내용 */
@@ -64,11 +72,26 @@
   var authCbs = [];
   var subscriptions = [];      /* [{table, cb}] (채널별 배열 묶음) */
   var channels = [];
+  var subscribeCount = 0;      /* 채널을 몇 번 새로 붙였는가 (재연결 시험용) */
 
   /* 문자 자동 입력(v3) 흔내 — 실제 SQL 함수 대신 같은 모양으로 답한다 */
   var SMS = { webhook_token: 'sms0token0for0test0only0abcdef', account_tail: '0273', card_tail: '2687' };
   var rpcMissing = {};         /* 함수를 아직 안 만든 상황 */
   var oldLimit = {};           /* v4 전 "idx 0~7" 제약을 흉내 낼 때 */
+
+  /* 장부 표가 바뀌면 핑도 올린다 (실제 SQL 트리거와 같은 역할) */
+  var LEDGER = ['moim_settings', 'moim_members', 'moim_payments', 'moim_expenses',
+                'moim_transactions', 'moim_notices'];
+
+  function bumpPing() {
+    gateTable[0].updated_at = new Date().toISOString();
+    channels.forEach(function (subs) {
+      subs.forEach(function (s) {
+        if (s.table !== 'moim_sync_ping') return;
+        setTimeout(function () { s.cb({ eventType: 'UPDATE', table: 'moim_sync_ping', new: {}, old: {} }); }, 10);
+      });
+    });
+  }
 
   function notify(table, type) {
     channels.forEach(function (subs) {
@@ -77,6 +100,7 @@
         setTimeout(function () { s.cb({ eventType: type, table: table, new: {}, old: {} }); }, 10);
       });
     });
+    if (LEDGER.indexOf(table) >= 0) bumpPing();
   }
 
   /* ---------- v5 함수 흔내 (실제 SQL 대신 같은 모양으로 답한다) ---------- */
@@ -167,6 +191,52 @@
     };
   }
 
+  /* v8 이 실제로 적용된 DB 인가 (표가 다 있고 v5·v7 도 된 DB) */
+  function gateReady() {
+    return gateOn && !v5Off && !v7Off &&
+      !isMissing('moim_settings') && !isMissing('moim_members') && !isMissing('moim_payments') &&
+      !isMissing('moim_expenses') && !isMissing('moim_transactions') && !isMissing('moim_notices');
+  }
+
+  /* ---------- v8 : 입장 비밀번호 · 장부 JSON ---------- */
+
+  function ledgerResult(args) {
+    /* v8 은 v5·v7 뒤에 실행된다 → 그것이 빠진 DB 에는 이 함수가 없다 */
+    if (!gateReady()) {
+      return { data: null, error: { code: 'PGRST202', message: 'Could not find the function public.verify_and_load_ledger(passcode) in the schema cache' } };
+    }
+    var pc = String(args && args.p_passcode != null ? args.p_passcode : '');
+    if (GATE.enabled && pc !== GATE.passcode) {
+      return { data: { ok: false, error: 'invalid_passcode' }, error: null };
+    }
+    var settings = clone(DB.moim_settings);
+    if (v5Off) {
+      settings = settings.map(function (r) {
+        var c = r; delete c.title; delete c.due_day; delete c.grace_day; delete c.tiers; return c;
+      });
+    }
+    var members = clone(DB.moim_members);
+    var payments = clone(DB.moim_payments);
+    if (v7Off) {
+      payments = payments.map(function (r) { delete r.exempt; return r; });
+      members = members.map(function (r) { delete r.custom_fee; return r; });
+    }
+    return {
+      data: {
+        ok: true,
+        gated: !!GATE.enabled,
+        sync_at: gateTable[0].updated_at,
+        settings: settings,
+        members: members,
+        payments: payments,
+        expenses: clone(DB.moim_expenses),
+        transactions: clone(DB.moim_transactions || []),
+        notices: v5Off ? [] : clone(DB.moim_notices || [])
+      },
+      error: null
+    };
+  }
+
   function createQuery(table) {
     var q = { table: table, type: 'select', filters: [], order: null, limit: null,
               payload: null, conflict: null, single: false };
@@ -174,6 +244,11 @@
     function run() {
       if (isMissing(table)) return missingError(table);
       var rows = DB[table] || (DB[table] = []);
+
+      /* v8 전에는 장부 표를 anon 이 직접 읽었다. v8 뒤에는 비밀번호 전에는 못 읽는다. */
+      if (gateReady() && !session && LEDGER.indexOf(table) >= 0) {
+        return { data: null, error: { code: '42501', message: 'permission denied for table ' + table } };
+      }
 
       /* v7 전 DB: exempt · custom_fee 칸이 없다 */
       if (q.type === 'select' && v7Off) {
@@ -414,6 +489,35 @@
           error: null
         });
       }
+      /* ---------- v8 : 입장 비밀번호 ---------- */
+      if (name === 'verify_and_load_ledger') {
+        if (loadDelay > 0 && !session) {
+          return new Promise(function (res) {
+            setTimeout(function () { res(ledgerResult(args)); }, loadDelay);
+          });
+        }
+        return Promise.resolve(ledgerResult(args));
+      }
+      if (name === 'set_viewer_passcode') {
+        if (!session) {
+          return Promise.resolve({ data: null, error: { code: '42501', message: 'permission denied for function set_viewer_passcode' } });
+        }
+        if (!gateReady()) {
+          return Promise.resolve({ data: null, error: { code: 'PGRST202', message: 'Could not find the function public.set_viewer_passcode in the schema cache' } });
+        }
+        var np = String(args.p_passcode == null ? '' : args.p_passcode).trim();
+        if (np === '') {                      /* 빈 값 = 입장 비밀번호 없애기 */
+          GATE.enabled = false;
+          bumpPing();
+          return Promise.resolve({ data: { ok: true, enabled: false }, error: null });
+        }
+        if (np.length < 6) return Promise.resolve({ data: { ok: false, error: 'too_short' }, error: null });
+        if (np.length > 64) return Promise.resolve({ data: { ok: false, error: 'too_long' }, error: null });
+        GATE.passcode = np;
+        GATE.enabled = true;
+        bumpPing();
+        return Promise.resolve({ data: { ok: true, enabled: true }, error: null });
+      }
       return Promise.resolve({ data: null, error: { code: 'PGRST202', message: 'Could not find the function public.' + name + ' in the schema cache' } });
     },
     auth: {
@@ -443,6 +547,7 @@
     channel: function (name) {
       var subs = [];
       channels.push(subs);
+      subscribeCount++;
       var ch = {
         on: function (type, filter, cb) {
           if (type === 'postgres_changes' && filter && filter.table) subs.push({ table: filter.table, cb: cb });
@@ -489,6 +594,15 @@
     oldMemberLimit: function (on) { oldLimit.moim_members = !!on; },
     sms: function () { return clone(SMS); },
     session: function () { return session; },
-    users: users
+    users: users,
+    /* v8 — 입장 비밀번호 */
+    gate: function () { return { passcode: GATE.passcode, enabled: GATE.enabled, on: gateOn, ping: gateTable[0].updated_at }; },
+    setPasscode: function (p) { GATE.passcode = String(p == null ? '' : p); GATE.enabled = true; },
+    disableGate: function () { GATE.enabled = false; },
+    dropGate: function () { gateOn = false; },
+    restoreGate: function () { gateOn = true; },
+    delayLoad: function (ms) { loadDelay = Math.max(0, Number(ms) || 0); },
+    subscribeCount: function () { return subscribeCount; },
+    bumpPing: bumpPing
   };
 }(window));

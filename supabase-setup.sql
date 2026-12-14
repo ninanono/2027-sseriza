@@ -21,6 +21,8 @@
 --  ※ 이미 이 파일을 실행한 적이 있으면 관리자가 supabase-migrate-v2.sql · supabase-migrate-v3-sms.sql ·
 --    supabase-migrate-v4-members.sql · supabase-migrate-v5-settings-sms.sql 만 따로 실행하면 됩니다.
 --  ※ 이 파일은 처음부터 인원 제한 없이(0 이상) 만들고, 회원 삭제 함수(remove_moim_member)까지 넣습니다.
+--  ※ 입장 비밀번호(v8)까지 쓰려면 이 파일 다음에 supabase-migrate-v8-passcode.sql 을 한 번 더 실행하세요.
+--    (그 전에는 이 파일대로 anon 공개 읽기가 열려 있습니다 — 읽기는 누구나) 
 --
 --  관리자 계정은 SQL 이 아니라 대시보드에서 만듭니다. (파일 맨 아래 안내 참고)
 -- ============================================================================

@@ -112,7 +112,7 @@ def static_checks():
              "styles.css", "sw.js", "supabase-setup.sql", "supabase-migrate-v2.sql",
              "supabase-migrate-v3-sms.sql", "supabase-migrate-v4-members.sql",
              "supabase-migrate-v5-settings-sms.sql", "supabase-migrate-v6-auto-sms.sql",
-             "supabase-migrate-v7-exempt.sql",
+             "supabase-migrate-v7-exempt.sql", "supabase-migrate-v8-passcode.sql",
              "vendor/supabase-js-2.120.0.js", "vendor/exceljs.min.js",
              "icons/icon-192.png", "icons/icon-512.png", "icons/icon-maskable-512.png",
              "icons/apple-touch-icon.png", "README.md"]
@@ -149,8 +149,8 @@ def static_checks():
         if a.endswith("/"):
             continue
         check("sw 자산 존재: " + a, os.path.isfile(os.path.join(APP, a.split("?")[0])))
-    check("sw 캐시 버전 v11", "moim-dues-v11" in sw, sw[:120])
-    check("sw 자산 v11", all(("%s?v=11" % f) in sw for f in ["styles.css", "core.js", "store.js", "xlsx.js", "app.js"]), sw[:400])
+    check("sw 캐시 버전 v12", "moim-dues-v12" in sw, sw[:120])
+    check("sw 자산 v12", all(("%s?v=12" % f) in sw for f in ["styles.css", "core.js", "store.js", "xlsx.js", "app.js"]), sw[:400])
 
     print("\n[2] DOM id 일치")
     ids = set(re.findall(r'id="([^"]+)"', html))
@@ -173,7 +173,7 @@ def static_checks():
     check("config.js publishable 키", "sb_publishable_" in cfg)
     check("CDN 미사용(로컬 vendor)", "vendor/supabase-js-2.120.0.js" in html
           and "https://cdn" not in html)
-    check("파일 버전 v11", all(("%s?v=11" % f) in html for f in ["styles.css", "core.js", "store.js", "xlsx.js", "app.js"]))
+    check("파일 버전 v12", all(("%s?v=12" % f) in html for f in ["styles.css", "core.js", "store.js", "xlsx.js", "app.js"]))
     check("개인별 내역 탭", 'data-tab="member"' in html and 'id="pane-member"' in html)
     check("회원 칩·월·구분 필터 id", all(('id="%s"' % i) in html for i in ["memChips", "memMonthChips", "memKindChips"]))
     check("입출금 폼 id", all(('id="%s"' % i) in html for i in ["txnForm", "txnMember", "txnDate", "txnKind",
@@ -457,6 +457,79 @@ def static_checks():
     check("setup.sql 에 옛 3인자 실행 권한 없음",
           "grant execute on function public.get_unpaid_sms_targets(text, int, int) to" not in setup)
 
+    print("\n[4-9] v8 입장 비밀번호 · 서버 검증 · 데이터 잠금")
+    v8 = read("supabase-migrate-v8-passcode.sql")
+    appjs = read("app.js")
+    storejs = read("store.js")
+    check("v8: 비공개 비밀번호 표", "create table if not exists public.moim_gate" in v8)
+    check("v8: 비밀번호 표 RLS", "alter table public.moim_gate enable row level security" in v8)
+    check("v8: 비밀번호 표 권한 회수", "revoke all on public.moim_gate from anon, authenticated" in v8)
+    check("v8: 비밀번호 표 읽기 정책 없음",
+          not re.search(r"on public\.moim_gate\s*\n\s*for select", v8))
+    check("v8: 기본 비밀번호 해시(sha256+솔트)", "sha256(convert_to(v_salt || ':sseriza@2027', 'UTF8'))" in v8)
+    check("v8pass: 비밀번호 원문 칸 없음",
+          re.search(r"^\s*passcode\s+text", v8, re.M) is None and "passcode_hash" in v8)
+    for t in ["moim_settings", "moim_members", "moim_payments", "moim_expenses",
+              "moim_transactions", "moim_notices"]:
+        check("v8: anon 읽기 정책 제거: " + t, "drop policy if exists %s_read on public.%s;" % (t, t) in v8)
+        check("v8: 관리자(authenticated) 읽기 유지: " + t,
+              "create policy %s_read on public.%s\n  for select to authenticated using (true);" % (t, t) in v8)
+    check("v8: anon 표 권한 회수", "revoke select on public.moim_settings," in v8
+          and "from anon;" in v8)
+    check("v8: 핑 표", "create table if not exists public.moim_sync_ping" in v8)
+    check("v8: 핑 표 anon 읽기 허용",
+          "grant select on public.moim_sync_ping to anon, authenticated" in v8
+          and "on public.moim_sync_ping\n  for select to anon, authenticated using (true)" in v8)
+    check("v8: 핑 표 실시간 등록", "alter publication supabase_realtime add table public.moim_sync_ping" in v8)
+    check("v8: 장부 표 변경 트리거 6개",
+          v8.count("for each statement execute function public.moim_touch_sync_ping()") == 6,
+          v8.count("for each statement execute function public.moim_touch_sync_ping()"))
+    for fn, sig in [("verify_and_load_ledger", "(text)"), ("set_viewer_passcode", "(text)")]:
+        check("v8 함수: " + fn, ("create or replace function public." + fn) in v8)
+        check("v8 함수 실행권한: " + fn, ("grant execute on function public.%s%s" % (fn, sig)) in v8)
+    check("v8 함수 SECURITY DEFINER", v8.lower().count("language plpgsql\nsecurity definer") == 3)
+    check("v8 함수 search_path", v8.count("set search_path = public") == 3)
+    check("v8: 틀리면 invalid_passcode 만", "'error', 'invalid_passcode'" in v8)
+    check("v8: 맞을 때만 장부 JSON (settings·members·payments·expenses·transactions·notices)",
+          all(("'%s'" % k) in v8 for k in ["settings", "members", "payments", "expenses", "transactions", "notices"]))
+    check("v8: 관리자만 비밀번호 변경(auth.uid)", "if auth.uid() is null then" in v8)
+    check("v8: 비밀번호 바꾸면 핑 올림", "update public.moim_sync_ping set updated_at = clock_timestamp()" in v8)
+    check("v8: 옛 비밀번호 기기 자동 잠김 안내", "예전 비밀번호를 저장해 둔 기기는" in v8 or "예전 비밀번호를 저장한 기기는" in v8)
+    check("v8: 확인 질의", "anon_read_policies" in v8 and "anon_read_tables" in v8)
+    check("v8: 여러 번 실행 안전", "if not exists" in v8 and "on conflict (id) do update" in v8)
+    check("v8: 켜기/끄기 칸(enabled)", "add column if not exists enabled boolean not null default true" in v8)
+    check("v8: 꺼져 있으면 비밀번호 없이 통과", "if not v_gate.enabled then" in v8 and "'gated',        false" in v8)
+    check("v8: 빈 값이면 입장 비밀번호 끄기", "if v_new = '' then" in v8 and "set enabled    = false" in v8)
+    check("v8: 다시 설정하면 켜기", "enabled       = true" in v8)
+    check("v8: 관리자 화면에 없애기 버튼", 'data-act="passclear"' in html and 'id="btnPassOffOk"' in html
+          and 'id="passOffBox"' in html)
+    check("v8: 앱이 끄기/켜기를 서버에 요청", "function clearViewerPass" in appjs
+          and "DB.setViewerPasscode('')" in appjs)
+    check("v8: store 가 빈 비밀번호도 보냄", "if (v && v.length < 6)" in storejs)
+
+    print("\n[4-10] v12 화면: 로딩 · 입장 비밀번호 · 미래 달")
+    check("v12: 로딩 화면", 'id="bootScreen"' in html and 'class="boot"' in html)
+    check("v12: 입장 비밀번호 화면",
+          all(('id="%s"' % i) in html for i in ["gateScreen", "gateForm", "gatePass", "gateErr", "gateSubmit"]))
+    check("v12: 본문은 처음에 숨김(body booting locked)", '<body class="booting locked">' in html)
+    check("v12: 관리자 비밀번호 변경 UI",
+          all(('id="%s"' % i) in html for i in ["viewerPassBox", "inViewerPass", "btnPassSave", "viewerPassNote"]))
+    check("v12: 개별 회비 안내는 기본 숨김", 'id="feeNote" hidden' in html)
+    check("v12: 앱이 로딩 전에 그리지 않음(init 에서 render 제거)",
+          appjs.index("DB = window.MoimBackend.create") < appjs.index("openAfterLoad(data)"))
+    check("v12: 로딩 전 본문 숨김(applyScreen)", "function applyScreen" in appjs and "body.classList.toggle('booting'" in appjs)
+    check("v12: 내려받기 차단(exportBlocked)", "function exportBlocked" in appjs and "if (exportBlocked()) return;" in appjs)
+    check("v12: future 달은 '미납' 대신 '예정'", "else if (r.status === 'planned') dayTxt" in appjs)
+    check("v12: pageshow(bfcache) 재연결", "addEventListener('pageshow'" in appjs and "e.persisted" in appjs)
+    check("v12: visibilitychange 재연결", "addEventListener('visibilitychange'" in appjs)
+    check("v12: online 재연결", "addEventListener('online'" in appjs)
+    check("v12: store 재구독(resubscribe)", "function resubscribe" in storejs and "resubscribe: resubscribe" in storejs)
+    check("v12: store 입장 비밀번호 잠금", "verify_and_load_ledger" in storejs and "'locked'" in storejs)
+    check("v12: store 핑 구독", "table: 'moim_sync_ping'" in storejs)
+    check("v12: store 비밀번호는 localStorage", "moim_dues_passcode_v8" in storejs)
+    check("v12: 관리자도 열람 가능", "if (session) return loadTables();" in storejs)
+    check("v12: 개별 회비 안내는 관리자만", "$('feeNote').hidden = !(admin && S.feeOk)" in appjs)
+
     print("\n[4-4] SQL 문법 · PL/pgSQL 파싱")
     parsed = check_sql_syntax("supabase-migrate-v3-sms.sql")
     check_sql_syntax("supabase-migrate-v2.sql")
@@ -464,6 +537,7 @@ def static_checks():
     check_sql_syntax("supabase-migrate-v5-settings-sms.sql")
     check_sql_syntax("supabase-migrate-v6-auto-sms.sql")
     check_sql_syntax("supabase-migrate-v7-exempt.sql")
+    check_sql_syntax("supabase-migrate-v8-passcode.sql")
     check_sql_syntax("supabase-setup.sql")
     if parsed is None:
         print("  (pglast 없음 — 구조 검사만 했습니다)")
@@ -471,13 +545,17 @@ def static_checks():
 
 # ---------------------------------------------------------------- 브라우저
 
-def make_variant(name, config_inline, mock=False, extra_script=None, pre_script=None):
+def make_variant(name, config_inline, mock=False, extra_script=None, pre_script=None, seed_pass=True):
     """index.html 을 복사해 config(과 필요하면 vendor) 를 바꾼 테스트 페이지."""
     html = read("index.html")
     html = html.replace('<script src="config.js"></script>', "<script>" + config_inline + "</script>")
     if mock:
+        # v8 부터는 입장 비밀번호가 있어야 장부가 내려온다 → 테스트 페이지는 미리 저장해 둔다
+        seed = ("try{localStorage.setItem('moim_dues_passcode_v8:mockproject.supabase.co',"
+                "'sseriza@2027');}catch(e){}") if seed_pass else ""
         html = html.replace('<script src="vendor/supabase-js-2.120.0.js"></script>',
                             "<script>\n" + read("tests/mock-supabase.js") + "\n</script>" +
+                            "<script>\n" + seed + "\n</script>" +
                             (("<script>\n" + pre_script + "\n</script>") if pre_script else ""))
     if extra_script:
         html = re.sub(r'<script src="core\.js[^"]*"></script>',
@@ -3402,13 +3480,32 @@ def live_check(ctx, base):
     check("publishable 키 인증 통과 (401·403 없음)", not bad, bad)
     check("자바스크립트 오류 없음", not errs, errs[:3])
 
-    statuses = [(u, s) for u, s in rest]
+    # rpc 호출(v8 입장 비밀번호 함수)은 '표 없음' 판단에서 뺀다
+    statuses = [(u, s) for u, s in rest if "/rest/v1/rpc/" not in u]
     # v5 표(공지)는 없어도 장부는 그대로 동작해야 하므로 '표 없음' 판단에서 뺀다
     missing_core = any(s == 404 and "/moim_transactions" not in u and "/moim_notices" not in u
                        for u, s in statuses)
     missing_tx = any(s == 404 and "/moim_transactions" in u for u, s in statuses)
     missing_notices = any(s == 404 and "/moim_notices" in u for u, s in statuses)
-    if missing_core:
+    gated = page.is_visible("#gateScreen")
+    if gated:
+        # v8 배포 뒤: 입장 비밀번호 전에는 장부가 내려오지 않는다
+        check("v8: 입장 비밀번호 화면", gated)
+        check("v8: 입장 전 장부 데이터 없음", page.locator("#memberList .mrow").count() == 0,
+              page.locator("#memberList .mrow").count())
+        check("v8: 입장 전 잔액 비어 있음",
+              page.evaluate("() => document.getElementById('balanceNum').textContent.trim()") == "",
+              page.evaluate("() => document.getElementById('balanceNum').textContent"))
+        leak = page.evaluate("""async () => {
+          const c = window.MOIM_CONFIG;
+          const h = { apikey: c.supabaseAnonKey };
+          const r = await fetch(c.supabaseUrl + '/rest/v1/moim_members?select=name&limit=1', { headers: h });
+          const t = await r.text();
+          return { status: r.status, body: t.slice(0, 60) };
+        }""")
+        check("v8: anon 키로 실명이 내려가지 않음",
+              leak["status"] in (401, 403) or leak["body"].strip() in ("[]", ""), leak)
+    elif missing_core:
         body = page.eval_on_selector("#errBanner", "el => el.textContent")
         check("표 없음 안내 (SQL 실행 안내)", "supabase-setup.sql" in body, body[:120])
         check("표 없을 때 샘플로 렌더(크래시 없음)",
@@ -3466,7 +3563,7 @@ def live_check(ctx, base):
 
     # 실제 프로젝트에 틀린 계정으로 로그인 → 오류 문구까지 확인 (계정 생성·변경 없음)
     page.set_viewport_size({"width": 390, "height": 844})
-    page.click("#btnAdmin")
+    page.click('#gateScreen [data-act="login"]' if gated else "#btnAdmin")
     page.wait_for_timeout(250)
     page.fill("#loginEmail", "no-such-admin-" + str(int(page.evaluate("Date.now()/1000"))) + "@example.com")
     page.fill("#loginPass", "definitely-wrong-1")
@@ -3477,7 +3574,7 @@ def live_check(ctx, base):
         check("실제 프로젝트 로그인 실패 문구", ("맞지 않" in msg) or ("확인해" in msg), msg)
     else:
         check("실제 프로젝트 로그인 실패 문구", False, "오류 표시 없음(계정이 있거나 응답 지연)")
-    check("실패 후에도 잠금 유지", page.is_visible("#roBanner"))
+    check("실패 후에도 잠금 유지", page.is_visible("#gateScreen") if gated else page.is_visible("#roBanner"))
     page.click('[data-act="loginclose"]')
     page.wait_for_timeout(150)
 
@@ -3736,7 +3833,576 @@ GROUPS = {
     "dark": lambda c, b: dark_check(c, b),
     "shots": lambda c, b: ledger_shots(c, b),
     "live": lambda c, b: live_check(c, b),
+    "gate": lambda c, b: gate_checks(c, b),
+    "v12": lambda c, b: v12_ui_checks(c, b),
+    "records": lambda c, b: v12_record_checks(c, b),
 }
+
+
+# ---------------------------------------------------------------- v12 (입장 비밀번호 · 로딩 · 재연결 · 테스트 기록)
+
+MOCK_PASS_KEY = "moim_dues_passcode_v8:mockproject.supabase.co"
+LEDGER_TABLES = ["moim_settings", "moim_members", "moim_payments", "moim_expenses",
+                 "moim_transactions", "moim_notices", "moim_member_contacts"]
+
+
+def _new_ctx(b, dark=False):
+    return b.new_context(viewport={"width": 390, "height": 844}, service_workers="block",
+                         accept_downloads=True)
+
+
+def gate_checks(ctx, base):
+    """[40] 브라우저 · 입장 비밀번호(서버 검증) — 잠금·오류·통과·저장·내려받기 차단·변경·해제"""
+    print("\n[40] 브라우저 · 입장 비밀번호 (v8 서버 검증 · 변경 · 해제)")
+    b = ctx.browser
+    make_variant("_v12gate.html", MOCK_CONFIG, mock=True, seed_pass=False)
+
+    # ---------- 1) 저장된 비밀번호가 없는 첫 접속 ----------
+    c1 = _new_ctx(b)
+    page = c1.new_page()
+    errs = []
+    page.on("pageerror", lambda e: errs.append("pageerror: " + str(e)))
+    page.on("console", lambda m: errs.append("console: " + m.text) if m.type == "error" else None)
+
+    page.goto(base + "/_v12gate.html")
+    page.wait_for_timeout(1200)
+    check("v12: 첫 접속은 입장 화면", page.is_visible("#gateScreen"))
+    check("v12: 입장 전 본문 숨김", not page.is_visible(".hd h1"))
+    check("v12: 입장 전 장부 데이터 없음", page.locator("#memberList .mrow").count() == 0)
+    check("v12: 입장 전 잔액 비어 있음",
+          page.evaluate("() => document.getElementById('balanceNum').textContent.trim()") == "",
+          page.evaluate("() => document.getElementById('balanceNum').textContent"))
+    check("v12: 로딩 화면은 닫힘", not page.is_visible("#bootScreen"))
+
+    # 틀린 비밀번호
+    page.fill("#gatePass", "wrong-pass")
+    page.click("#gateSubmit")
+    page.wait_for_timeout(600)
+    check("v12: 틀린 비밀번호 안내", page.is_visible("#gateErr") and "맞지 않" in page.inner_text("#gateErr"),
+          page.inner_text("#gateErr"))
+    check("v12: 틀린 뒤에도 잠금", page.evaluate("() => document.body.classList.contains('locked')") is True)
+    check("v12: 틀린 비밀번호는 저장하지 않음",
+          page.evaluate("() => localStorage.getItem(%r)" % MOCK_PASS_KEY) is None,
+          page.evaluate("() => localStorage.getItem(%r)" % MOCK_PASS_KEY))
+    check("v12: 틀린 뒤에도 장부 안 보임", page.locator("#memberList .mrow").count() == 0)
+
+    # 잠금 중에는 내려받기도 막힌다 (본문이 숨어 있어도 동작은 막혀야 한다)
+    page.evaluate("""() => document.querySelector('[data-act="csv2"]').click()""")
+    page.wait_for_timeout(250)
+    check("v12: 잠금 중 내려받기 차단", "다 불러온" in page.inner_text("#toast"), page.inner_text("#toast"))
+
+    # 올바른 비밀번호
+    page.fill("#gatePass", "sseriza@2027")
+    page.click("#gateSubmit")
+    page.wait_for_timeout(1200)
+    check("v12: 올바른 비밀번호로 열림", not page.is_visible("#gateScreen"))
+    check("v12: 장부 렌더(이름)", "김민수" in page.inner_text("#memberList"), page.inner_text("#memberList")[:80])
+    check("v12: 잔액 206,000", page.inner_text("#balanceNum").replace(",", "") == "206000",
+          page.inner_text("#balanceNum"))
+    check("v12: 비밀번호를 기기에 저장",
+          page.evaluate("() => localStorage.getItem(%r)" % MOCK_PASS_KEY) == "sseriza@2027",
+          page.evaluate("() => localStorage.getItem(%r)" % MOCK_PASS_KEY))
+    check("v12: 게이트 상태(열림)", page.evaluate("() => window.__moim.gate()")["unlocked"] is True)
+
+    # 일반 열람: 개별 회비 안내문은 숨김 (실제 칸이 없으므로)
+    page.click("#setBox > summary")
+    page.wait_for_timeout(250)
+    check("v12: 일반 열람에는 개별 회비 안내 숨김", not page.is_visible("#feeNote"))
+    check("v12: 일반 열람에는 비밀번호 변경 숨김", not page.is_visible("#viewerPassBox"))
+    page.click("#setBox > summary")
+    page.wait_for_timeout(150)
+
+    # 다시 열어도 묻지 않는다
+    page.reload()
+    page.wait_for_timeout(1300)
+    check("v12: 다시 열면 비밀번호 묻지 않음", not page.is_visible("#gateScreen"))
+    check("v12: 다시 열어도 장부 렌더", "김민수" in page.inner_text("#memberList"))
+
+    # 통과 후에는 내려받기 동작
+    page.click("#setBox > summary")
+    page.wait_for_timeout(200)
+    try:
+        with page.expect_download(timeout=6000) as dl:
+            page.click('[data-act="csv2"]')
+        check("v12: 통과 후 납부 CSV 내려받기", dl.value.suggested_filename.startswith("모임회비_납부_"),
+              dl.value.suggested_filename)
+    except Exception as e:
+        check("v12: 통과 후 납부 CSV 내려받기", False, e)
+    page.click("#setBox > summary")
+    page.wait_for_timeout(120)
+
+    # 관리자가 비밀번호를 바꾸면 → 열려 있던 기기도 자동으로 잠긴다
+    page.evaluate("""() => { window.__MOCK__.setPasscode('changed-2027'); window.__MOCK__.bumpPing(); }""")
+    page.wait_for_timeout(1500)
+    check("v12: 비밀번호가 바뀌면 자동으로 잠김", page.is_visible("#gateScreen"))
+    check("v12: 바뀜 안내", "바뀌" in page.inner_text("#gateErr"), page.inner_text("#gateErr"))
+    check("v12: 옛 비밀번호 폐기",
+          page.evaluate("() => localStorage.getItem(%r)" % MOCK_PASS_KEY) is None,
+          page.evaluate("() => localStorage.getItem(%r)" % MOCK_PASS_KEY))
+    check("v12: 잠긴 뒤 장부 숨김", not page.is_visible(".hd h1"))
+    page.fill("#gatePass", "changed-2027")
+    page.click("#gateSubmit")
+    page.wait_for_timeout(1200)
+    check("v12: 새 비밀번호로 열림", not page.is_visible("#gateScreen"))
+    check("v12: 새 비밀번호도 저장",
+          page.evaluate("() => localStorage.getItem(%r)" % MOCK_PASS_KEY) == "changed-2027")
+    check("v12: 입장 화면 콘솔 오류 없음", not errs, errs[:4])
+    c1.close()
+
+    # ---------- 2) 관리자 로그인으로 열람 + 변경 · 없애기 · 다시 설정 ----------
+    c2 = _new_ctx(b)
+    page = c2.new_page()
+    errs2 = []
+    page.on("pageerror", lambda e: errs2.append("pageerror: " + str(e)))
+    page.on("console", lambda m: errs2.append("console: " + m.text) if m.type == "error" else None)
+    page.goto(base + "/_v12gate.html")
+    page.wait_for_timeout(1200)
+    check("v12: 입장 화면에 관리자 로그인 버튼", page.is_visible('#gateScreen [data-act="login"]'))
+    page.click('#gateScreen [data-act="login"]')
+    page.wait_for_timeout(300)
+    check("v12: 입장 화면에서 로그인 창 열림", page.is_visible("#loginModal"))
+    page.fill("#loginEmail", "admin@example.com")
+    page.fill("#loginPass", "secret123")
+    page.click("#loginSubmit")
+    page.wait_for_timeout(1300)
+    check("v12: 관리자 로그인으로 열람", not page.is_visible("#gateScreen")
+          and "김민수" in page.inner_text("#memberList"), page.inner_text("#memberList")[:60])
+    check("v12: 관리자 버튼 = 로그아웃", page.inner_text("#btnAdmin").strip() == "로그아웃")
+    page.click("#setBox > summary")
+    page.wait_for_timeout(250)
+    check("v12: 관리자에게 개별 회비 안내 보임", page.is_visible("#feeNote"))
+    check("v12: 관리자에게 비밀번호 변경 보임", page.is_visible("#viewerPassBox"))
+    check("v12: 비밀번호 없애기 버튼 있음", page.is_visible("#btnPassOff"))
+
+    # 짧은 비밀번호는 거부
+    page.fill("#inViewerPass", "123")
+    page.click("#btnPassSave")
+    page.wait_for_timeout(600)
+    check("v12: 6자 미만 거부", "6자" in page.inner_text("#toast"), page.inner_text("#toast"))
+    check("v12: 거부되면 비밀번호 그대로",
+          page.evaluate("() => window.__MOCK__.gate()['passcode']") == "sseriza@2027",
+          page.evaluate("() => window.__MOCK__.gate()"))
+
+    # 변경
+    page.fill("#inViewerPass", "newpass-2027")
+    page.click("#btnPassSave")
+    page.wait_for_timeout(1000)
+    check("v12: 관리자가 비밀번호 변경",
+          page.evaluate("() => window.__MOCK__.gate()['passcode']") == "newpass-2027",
+          page.evaluate("() => window.__MOCK__.gate()"))
+    check("v12: 바꿔도 켜져 있음",
+          page.evaluate("() => window.__MOCK__.gate()['enabled']") is True)
+    check("v12: 바꿈 안내 토스트", "바꿨" in page.inner_text("#toast"), page.inner_text("#toast"))
+    check("v12: 바꾼 기기는 저장값 삭제(다음에 다시 묻는다)",
+          page.evaluate("() => window.__moim.gate()['hasPasscode']") is False,
+          page.evaluate("() => window.__moim.gate()"))
+
+    # 없애기(해제) — 한 번 더 묻는다
+    page.click("#btnPassOff")
+    page.wait_for_timeout(300)
+    check("v12: 없애기 확인 상자", page.is_visible("#passOffBox"))
+    page.click('[data-act="passclearcancel"]')
+    page.wait_for_timeout(250)
+    check("v12: 없애기 취소", not page.is_visible("#passOffBox"))
+    check("v12: 취소하면 그대로 잠김",
+          page.evaluate("() => window.__MOCK__.gate()['enabled']") is True)
+
+    page.click("#btnPassOff")
+    page.wait_for_timeout(250)
+    page.click("#btnPassOffOk")
+    page.wait_for_timeout(1100)
+    check("v12: 입장 비밀번호 없애기(해제)",
+          page.evaluate("() => window.__MOCK__.gate()['enabled']") is False,
+          page.evaluate("() => window.__MOCK__.gate()"))
+    check("v12: 해제 안내 토스트", "껐" in page.inner_text("#toast"), page.inner_text("#toast"))
+    check("v12: 해제 뒤 안내 문구", "꺼져" in page.inner_text("#viewerPassNote"),
+          page.inner_text("#viewerPassNote"))
+    check("v12: 해제 확인 상자 닫힘", not page.is_visible("#passOffBox"))
+
+    # 해제 상태에서는 비밀번호 없이 열린다 (저장된 비밀번호가 없는 기기 · 서버 상태를 흉내)
+    make_variant("_v12open.html", MOCK_CONFIG, mock=True, seed_pass=False,
+                 pre_script="window.__MOCK__.disableGate();")
+    c4 = _new_ctx(b)
+    p4 = c4.new_page()
+    errs4 = []
+    p4.on("pageerror", lambda e: errs4.append("pageerror: " + str(e)))
+    p4.goto(base + "/_v12open.html")
+    p4.wait_for_timeout(1300)
+    check("v12: 해제 상태면 입장 화면 없이 열림", not p4.is_visible("#gateScreen"))
+    check("v12: 해제 상태에서도 장부 렌더", "김민수" in p4.inner_text("#memberList"))
+    check("v12: 해제 상태에서는 비밀번호를 저장하지 않음",
+          p4.evaluate("() => localStorage.getItem(%r)" % MOCK_PASS_KEY) is None,
+          p4.evaluate("() => localStorage.getItem(%r)" % MOCK_PASS_KEY))
+    check("v12: 해제 상태 콘솔 오류 없음", not errs4, errs4[:4])
+    p4.close()
+    c4.close()
+
+    # 다시 설정하면 그 즉시 잠긴다
+    page.fill("#inViewerPass", "again-2027")
+    page.click("#btnPassSave")
+    page.wait_for_timeout(1100)
+    check("v12: 다시 설정하면 켜짐",
+          page.evaluate("() => window.__MOCK__.gate()['enabled']") is True
+          and page.evaluate("() => window.__MOCK__.gate()['passcode']") == "again-2027",
+          page.evaluate("() => window.__MOCK__.gate()"))
+
+    make_variant("_v12again.html", MOCK_CONFIG, mock=True, seed_pass=False,
+                 pre_script="window.__MOCK__.setPasscode('again-2027');")
+    c5 = _new_ctx(b)
+    p5 = c5.new_page()
+    p5.goto(base + "/_v12again.html")
+    p5.wait_for_timeout(1300)
+    check("v12: 다시 설정하면 새 기기도 잠김", p5.is_visible("#gateScreen"))
+    p5.fill("#gatePass", "newpass-2027")
+    p5.click("#gateSubmit")
+    p5.wait_for_timeout(600)
+    check("v12: 예전 비밀번호로는 안 열림", p5.is_visible("#gateScreen")
+          and "맞지 않" in p5.inner_text("#gateErr"), p5.inner_text("#gateErr"))
+    p5.fill("#gatePass", "again-2027")
+    p5.click("#gateSubmit")
+    p5.wait_for_timeout(1200)
+    check("v12: 새로 정한 비밀번호로 열림", not p5.is_visible("#gateScreen")
+          and "김민수" in p5.inner_text("#memberList"))
+    p5.close()
+    c5.close()
+
+    # 로그아웃 — 기기에 비밀번호가 없으니 다시 잠긴다
+    page.click("#btnAdmin")
+    page.wait_for_timeout(1000)
+    check("v12: 로그아웃하면 다시 잠김", page.is_visible("#gateScreen"))
+    page.fill("#gatePass", "again-2027")
+    page.click("#gateSubmit")
+    page.wait_for_timeout(1200)
+    check("v12: 게스트도 새 비밀번호로 열람", not page.is_visible("#gateScreen")
+          and "김민수" in page.inner_text("#memberList"))
+    page.wait_for_timeout(250)
+    check("v12: 게스트에게는 개별 회비 안내 숨김", not page.is_visible("#feeNote"))
+    check("v12: 관리자 화면 콘솔 오류 없음", not errs2, errs2[:4])
+    c2.close()
+
+    # ---------- 3) v8 전 DB 는 예전처럼 (비밀번호 없이) 동작 ----------
+    c3 = _new_ctx(b)
+    page = c3.new_page()
+    errs3 = []
+    page.on("pageerror", lambda e: errs3.append("pageerror: " + str(e)))
+    make_variant("_v12nogate.html", MOCK_CONFIG, mock=True, seed_pass=False,
+                 pre_script="window.__MOCK__.dropGate();")
+    page.goto(base + "/_v12nogate.html")
+    page.wait_for_timeout(1300)
+    check("v8 전 DB: 입장 화면 없이 열림", not page.is_visible("#gateScreen"))
+    check("v8 전 DB: 장부 렌더", "김민수" in page.inner_text("#memberList"))
+    check("v8 전 DB: 콘솔 오류 없음", not errs3, errs3[:4])
+    page.close()
+    c3.close()
+    os.remove(os.path.join(APP, "_v12nogate.html"))
+    os.remove(os.path.join(APP, "_v12open.html"))
+    os.remove(os.path.join(APP, "_v12again.html"))
+    os.remove(os.path.join(APP, "_v12gate.html"))
+
+
+def v12_ui_checks(ctx, base):
+    """[41] 브라우저 · 로딩 중 기본값 미노출 · 미래 달 미납 0 · 뒤로가기 재연결"""
+    print("\n[41] 브라우저 · 로딩 · 미래 달 · 재연결")
+    b = ctx.browser
+
+    # ---------- 1) 로딩 중 틀린 기본값이 보이지 않는다 ----------
+    make_variant("_v12boot.html", MOCK_CONFIG, mock=True,
+                 pre_script="window.__MOCK__.delayLoad(1400);")
+    c = _new_ctx(b)
+    page = c.new_page()
+    errs = []
+    page.on("pageerror", lambda e: errs.append("pageerror: " + str(e)))
+    page.on("console", lambda m: errs.append("console: " + m.text) if m.type == "error" else None)
+    page.goto(base + "/_v12boot.html")
+    snap = page.evaluate("""() => ({
+      booting: document.body.classList.contains('booting'),
+      app: getComputedStyle(document.querySelector('.app')).display,
+      bal: document.getElementById('balanceNum').textContent.trim(),
+      sub: document.getElementById('hdSub').textContent.trim(),
+      year: document.querySelectorAll('#yearChips .ychip').length,
+      rows: document.querySelectorAll('#memberList .mrow').length
+    })""")
+    check("v12: 로딩 중 본문 숨김", snap["booting"] and snap["app"] == "none", snap)
+    check("v12: 로딩 중 2026년·미납 숫자 없음",
+          snap["bal"] == "" and "2026" not in snap["sub"] and snap["rows"] == 0, snap)
+    check("v12: 로딩 중 연도 칩도 없음", snap["year"] == 0, snap["year"])
+
+    bad = []
+    for _ in range(3):
+        page.reload(wait_until="domcontentloaded")
+        try:
+            v = page.evaluate("""() => ({
+              app: getComputedStyle(document.querySelector('.app')).display,
+              bal: document.getElementById('balanceNum').textContent.trim(),
+              booting: document.body.classList.contains('booting')
+            })""")
+        except Exception as e:
+            v = {"err": str(e)}
+        if v.get("app") != "none" or v.get("bal") != "":
+            bad.append(v)
+        page.wait_for_timeout(1800)
+        if page.inner_text("#balanceNum").replace(",", "") != "206000":
+            bad.append(("late", page.inner_text("#balanceNum")))
+    check("v12: 새로고침 3번 — 틀린 연도·미납액이 먼저 뜨지 않음", not bad, bad)
+
+    page.wait_for_timeout(400)
+    check("v12: 로딩 뒤 본문 표시", page.is_visible(".hd h1"))
+    check("v12: 로딩 뒤 잔액 206,000", page.inner_text("#balanceNum").replace(",", "") == "206000",
+          page.inner_text("#balanceNum"))
+    check("v12: body 클래스 정리", page.evaluate(
+        "() => !document.body.classList.contains('booting') && !document.body.classList.contains('locked')"))
+    check("v12: 로딩 화면 콘솔 오류 없음", not errs, errs[:4])
+    page.close()
+    os.remove(os.path.join(APP, "_v12boot.html"))
+
+    # ---------- 2) 아직 시작 전인 달(2027)은 미납이 아니다 ----------
+    make_variant("_v12future.html", MOCK_CONFIG, mock=True,
+                 pre_script=("(function(){var st=window.__MOCK__.db.moim_settings[0];"
+                             "st.year=2027;st.start_month=1;st.base_carry=0;"
+                             "st.ref_date=null;})();"))
+    page = c.new_page()
+    errs2 = []
+    page.on("pageerror", lambda e: errs2.append("pageerror: " + str(e)))
+    page.goto(base + "/_v12future.html")
+    page.wait_for_timeout(1500)
+    check("2027: 연도 칩에 2027년", "2027년" in page.inner_text("#yearChips"), page.inner_text("#yearChips"))
+    plan = page.evaluate("""() => {
+      const v = window.__moim.view();
+      return {
+        year: v.year,
+        states: v.months.map(m => m.state),
+        counts: v.months.map(m => m.unpaidCount),
+        sums: v.months.map(m => m.unpaidSum),
+        focus: v.focusMonth
+      };
+    }""")
+    check("2027: 모든 달이 '예정'", set(plan["states"]) == {"planned"}, plan["states"])
+    check("2027: 미래 달 미납자 수 0", sum(plan["counts"]) == 0, plan["counts"])
+    check("2027: 미래 달 미납 합계 0원", sum(plan["sums"]) == 0, plan["sums"])
+    check("2027: 요약 카드 미납 '—'", "시작되면 자동 계산" in page.inner_text("#stats"),
+          page.inner_text("#stats")[:160])
+    check("2027: 미납 상자에 미납자 없음", "미납자가 없어요" in page.inner_text("#unpaidBox"),
+          page.inner_text("#unpaidBox"))
+    check("2027: 미납 상자에 '아직 시작하지 않은 달'", "아직 시작하지 않은 달" in page.inner_text("#unpaidBox"),
+          page.inner_text("#unpaidBox"))
+    check("2027: 미납 오른쪽 합계 비어 있음", page.inner_text("#unpaidRight").strip() == "",
+          page.inner_text("#unpaidRight"))
+
+    page.click('[data-tab="monthly"]')
+    page.wait_for_timeout(250)
+    days = page.eval_on_selector_all("#memberList .c-day", "els => els.map(e => e.textContent.trim())")
+    check("2027: 월별 표에 '미납' 대신 '예정'(—)", days and set(days) == {"—"}, days)
+    chips = page.eval_on_selector_all("#memberList .c-st .chip", "els => els.map(e => e.textContent.trim())")
+    check("2027: 상태 칩은 '예정'", chips and set(chips) == {"예정"}, chips)
+    check("2027: 월별 표에 '미납' 글자 없음", "미납" not in page.inner_text("#memberList"),
+          page.inner_text("#memberList")[:200])
+
+    page.click('[data-tab="summary"]')
+    page.wait_for_timeout(200)
+    unpaid_col = page.eval_on_selector_all("#ledgerWide tr td:nth-child(7)", "els => els.map(e => e.textContent.trim())")
+    check("2027: 월별 정산 표의 미납 칸도 비어 있음", unpaid_col and set(unpaid_col) == {""}, unpaid_col)
+    same = page.evaluate("""() => window.__moim.view().months.every(m =>
+        m.unpaidCount === m.rows.filter(r => r.unpaid > 0).length &&
+        ((m.unpaidCount === 0) === (m.unpaidSum === 0)))""")
+    check("2027: 표·요약의 미납 기준이 같음", same is True, same)
+    check("2027: 콘솔 오류 없음", not errs2, errs2[:4])
+    page.close()
+
+    # ---------- 3) 뒤로가기 · 앱 복귀 · 온라인 복귀 — 실시간 재연결 ----------
+    make_variant("_v12recon.html", MOCK_CONFIG, mock=True)
+    page = c.new_page()
+    errs3 = []
+    page.on("pageerror", lambda e: errs3.append("pageerror: " + str(e)))
+    page.goto(base + "/_v12recon.html")
+    page.wait_for_timeout(1500)
+    page.click('[data-tab="expenses"]')
+    page.wait_for_timeout(200)
+    before = page.evaluate("() => window.__MOCK__.subscribeCount()")
+
+    page.evaluate("""() => { window.__MOCK__.db.moim_expenses.push({
+        id: 'recon1', spent_on: '2026-12-14', description: '복귀 뒤 지출', amount: 4100,
+        method: '현금', memo: '', member_idx: null }); }""")
+    page.wait_for_timeout(300)
+    check("재연결 전: 새 기록은 아직 안 보임", "복귀 뒤 지출" not in page.inner_text("#expList"),
+          page.inner_text("#expList")[:160])
+
+    page.evaluate("() => window.dispatchEvent(new PageTransitionEvent('pageshow', {persisted: true}))")
+    page.wait_for_timeout(1200)
+    check("뒤로가기(bfcache): 채널을 다시 붙임",
+          page.evaluate("() => window.__MOCK__.subscribeCount()") > before,
+          (before, page.evaluate("() => window.__MOCK__.subscribeCount()")))
+    check("뒤로가기(bfcache): 최신 데이터 반영", "복귀 뒤 지출" in page.inner_text("#expList"),
+          page.inner_text("#expList")[:200])
+    check("뒤로가기(bfcache): 상태 표시 실시간",
+          "실시간" in page.inner_text("#statusText"), page.inner_text("#statusText"))
+
+    page.wait_for_timeout(3200)
+    before2 = page.evaluate("() => window.__MOCK__.subscribeCount()")
+    page.evaluate("""() => { window.__MOCK__.db.moim_expenses.push({
+        id: 'recon2', spent_on: '2026-12-15', description: '앱 복귀 지출', amount: 5200,
+        method: '카드', memo: '', member_idx: null }); }""")
+    page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+    page.wait_for_timeout(1200)
+    check("앱 복귀(visibilitychange): 재구독",
+          page.evaluate("() => window.__MOCK__.subscribeCount()") > before2,
+          (before2, page.evaluate("() => window.__MOCK__.subscribeCount()")))
+    check("앱 복귀(visibilitychange): 최신 데이터 반영", "앱 복귀 지출" in page.inner_text("#expList"),
+          page.inner_text("#expList")[:200])
+
+    page.wait_for_timeout(3200)
+    page.evaluate("() => window.dispatchEvent(new Event('online'))")
+    page.wait_for_timeout(900)
+    check("온라인 복귀: 상태 표시 실시간", "실시간" in page.inner_text("#statusText"),
+          page.inner_text("#statusText"))
+    check("재연결: 콘솔 오류 없음", not errs3, errs3[:4])
+    page.close()
+    c.close()
+    os.remove(os.path.join(APP, "_v12future.html"))
+    os.remove(os.path.join(APP, "_v12recon.html"))
+
+
+def v12_record_checks(ctx, base):
+    """[42] 테스트 기록으로 벌금 구간(6/15/22/29일)·잔액 이월·개인별 합계를 확인하고 지운다"""
+    print("\n[42] 테스트 기록 검증 — 벌금 구간 · 이월 · 개인별 합계 · 기록 남김 없음")
+    b = ctx.browser
+    pre = ("(function(){var st=window.__MOCK__.db.moim_settings[0];"
+           "st.year=2027;st.start_month=1;st.base_carry=100000;st.fee=20000;"
+           "st.unit=10000;st.ref_date='2027-07-20';"
+           "window.__MOCK__.db.moim_payments=[];"
+           "window.__MOCK__.db.moim_expenses=[];"
+           "window.__MOCK__.db.moim_transactions=[];})();")
+    make_variant("_v12rec.html", MOCK_CONFIG, mock=True, pre_script=pre)
+    c = _new_ctx(b)
+    page = c.new_page()
+    errs = []
+    page.on("pageerror", lambda e: errs.append("pageerror: " + str(e)))
+    page.goto(base + "/_v12rec.html")
+    page.wait_for_timeout(1500)
+
+    snap_js = ("() => JSON.stringify(%s.map(t => window.__MOCK__.rows(t)))" % json.dumps(LEDGER_TABLES))
+    before_snapshot = page.evaluate(snap_js)
+
+    page.click("#btnAdmin")
+    page.wait_for_timeout(250)
+    page.fill("#loginEmail", "admin@example.com")
+    page.fill("#loginPass", "secret123")
+    page.click("#loginSubmit")
+    page.wait_for_timeout(1300)
+
+    # 7월에만 테스트 기록을 넣는다 (6·15·22·29일 납부 · 두 번 입금 · 지출 · 출금)
+    page.evaluate("""() => {
+      const M = window.__MOCK__;
+      const add = (i, d, a) => M.db.moim_payments.push(
+        { year: 2027, month: 7, member_idx: i, pay_day: d, actual_amount: a, exempt: false });
+      add(0, 6, 30000);
+      add(1, 15, 40000);
+      add(2, 22, 50000);
+      add(3, 29, 60000);
+      M.db.moim_transactions.push({ id: '__t_tx1', year: 2027, month: 7, member_idx: 5,
+        tx_date: '2027-07-03', kind: 'in', category: '회비', description: '7월 1차',
+        amount: 5000, source: 'manual', memo: '__test' });
+      M.db.moim_transactions.push({ id: '__t_tx2', year: 2027, month: 7, member_idx: 5,
+        tx_date: '2027-07-08', kind: 'in', category: '회비', description: '7월 2차',
+        amount: 15000, source: 'manual', memo: '__test' });
+      M.db.moim_transactions.push({ id: '__t_tx3', year: 2027, month: 7, member_idx: 6,
+        tx_date: '2027-07-10', kind: 'out', category: '지출', description: '테스트 출금',
+        amount: 7000, source: 'manual', memo: '__test' });
+      M.db.moim_expenses.push({ id: '__t_exp1', spent_on: '2027-07-12', description: '테스트 지출',
+        amount: 3000, method: '현금', memo: '__test', member_idx: 6 });
+      M.bumpPing();
+    }""")
+    page.wait_for_timeout(1400)
+
+    got = page.evaluate("""() => {
+      const v = window.__moim.view();
+      const j = v.months[6];
+      const book = window.__moim.book();
+      return {
+        elapsed: j.elapsed,
+        rows: j.rows.map(r => ({ i: r.index, day: r.day, pen: r.penalty, total: r.total,
+                                 actual: r.actual, status: r.status, unpaid: r.unpaid,
+                                 derived: r.derived })),
+        feeIn: j.feeIn, penIn: j.penIn, exp: j.exp, unpaidCount: j.unpaidCount,
+        unpaidSum: j.unpaidSum, carryIn: j.carryIn, carryOut: j.carryOut,
+        junCarryOut: v.months[5].carryOut,
+        janUnpaid: v.months[0].unpaidSum, janCount: v.months[0].unpaidCount,
+        m5: book.members[5].totals, m6: book.members[6].totals,
+        m5jul: book.members[5].months[6]
+      };
+    }""")
+
+    rows = {r["i"]: r for r in got["rows"]}
+    check("테스트 기록: 7월 경과일 19", got["elapsed"] == 19, got["elapsed"])
+    near("6일 납부 벌금 1만원", rows[0]["pen"], 10000)
+    near("6일 납부 합계 3만원", rows[0]["total"], 30000)
+    check("6일 납부 = 지연완납", rows[0]["status"] == "late", rows[0]["status"])
+    near("15일 납부 벌금 2만원", rows[1]["pen"], 20000)
+    near("15일 납부 합계 4만원", rows[1]["total"], 40000)
+    near("22일 납부 벌금 3만원", rows[2]["pen"], 30000)
+    near("22일 납부 합계 5만원", rows[2]["total"], 50000)
+    near("29일 납부 벌금 4만원", rows[3]["pen"], 40000)
+    near("29일 납부 합계 6만원", rows[3]["total"], 60000)
+    near("미납(20일 기준) 벌금 2만원", rows[4]["pen"], 20000)
+    near("미납 합계 4만원", rows[4]["unpaid"], 40000)
+    check("두 번 입금 = 일부납", rows[5]["status"] == "partial", rows[5]["status"])
+    check("두 번 입금: 가장 늦은 날(8일)", rows[5]["day"] == 8 and rows[5]["derived"] is True, rows[5])
+    near("두 번 입금 합계 20,000", rows[5]["actual"], 20000)
+    near("두 번 입금 부족분 10,000", rows[5]["unpaid"], 10000)
+
+    near("7월 회비 수입 100,000", got["feeIn"], 100000)
+    near("7월 벌금 수입 100,000", got["penIn"], 100000)
+    near("7월 지출 10,000(공통 3,000 + 출금 7,000)", got["exp"], 10000)
+    check("7월 미납자 4명", got["unpaidCount"] == 4, got["unpaidCount"])
+    near("7월 미납 합계 130,000", got["unpaidSum"], 130000)
+    near("7월 이월 100,000", got["carryIn"], 100000)
+    near("7월 말 잔액 290,000", got["carryOut"], 290000)
+    near("6월 말 잔액 = 7월 이월", got["junCarryOut"], got["carryIn"])
+    near("1월 미납 합계 480,000 (8명 × 60,000)", got["janUnpaid"], 480000)
+    check("1월 미납자 8명", got["janCount"] == 8, got["janCount"])
+    near("개인별: 5번 총 입금 20,000", got["m5"]["inSum"], 20000)
+    check("개인별: 5번 입금 2건", got["m5"]["inCount"] == 2, got["m5"]["inCount"])
+    near("개인별: 6번 출금 7,000", got["m6"]["outSum"], 7000)
+    near("개인별: 6번 지출 3,000", got["m6"]["expSum"], 3000)
+    check("개인별: 5번 7월 입금 줄 2개", len(got["m5jul"]["inList"]) == 2,
+          len(got["m5jul"]["inList"]))
+
+    # 앱으로 지출 하나 넣었다가 지우기 (직접 넣은 기록도 앱에서 지울 수 있는지)
+    page.click('[data-tab="expenses"]')
+    page.fill("#expDesc", "UI 테스트 지출")
+    page.fill("#expAmount", "1500")
+    page.click("#btnExpSave")
+    page.wait_for_timeout(900)
+    ui_row = page.locator('#expList .exrow', has_text="UI 테스트 지출")
+    check("UI: 테스트 지출 추가", ui_row.count() == 1, ui_row.count())
+    ui_row.locator('[data-act="expdel"]').click()
+    page.wait_for_timeout(250)
+    page.locator('#expList [data-act="expdelok"]').click()
+    page.wait_for_timeout(1000)
+    check("UI: 테스트 지출 삭제", "UI 테스트 지출" not in page.inner_text("#expList"))
+
+    # 넣었던 테스트 기록을 모두 지운다
+    page.evaluate("""() => {
+      const M = window.__MOCK__;
+      M.db.moim_payments = M.db.moim_payments.filter(p => !(p.year === 2027 && p.month === 7));
+      M.db.moim_transactions = M.db.moim_transactions.filter(t => String(t.id).indexOf('__t_') !== 0);
+      M.db.moim_expenses = M.db.moim_expenses.filter(x => String(x.id).indexOf('__t_') !== 0);
+      M.bumpPing();
+    }""")
+    page.wait_for_timeout(1400)
+    after_snapshot = page.evaluate(snap_js)
+    check("테스트 기록이 남지 않음 (표 전부 원래대로)", after_snapshot == before_snapshot,
+          "before!=after")
+    check("지운 뒤 미납 8명으로 복귀",
+          page.evaluate("() => window.__moim.view().months[6].unpaidCount") == 8,
+          page.evaluate("() => window.__moim.view().months[6].unpaidCount"))
+    check("지운 뒤 7월 지출 0",
+          page.evaluate("() => window.__moim.view().months[6].exp") == 0,
+          page.evaluate("() => window.__moim.view().months[6].exp"))
+    check("테스트 기록: 콘솔 오류 없음", not errs, errs[:4])
+
+    page.close()
+    c.close()
+    os.remove(os.path.join(APP, "_v12rec.html"))
 
 
 def main():

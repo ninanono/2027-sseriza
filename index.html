@@ -15,9 +15,40 @@
 <link rel="manifest" href="manifest.json">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
-<link rel="stylesheet" href="styles.css?v=11">
+<link rel="stylesheet" href="styles.css?v=12">
 </head>
-<body>
+<body class="booting locked">
+
+<!-- ===== 로딩 (데이터를 다 받기 전 — 틀린 기본값을 보여 주지 않는다) ===== -->
+<div class="boot" id="bootScreen" role="status" aria-live="polite">
+  <div class="boot-card">
+    <div class="boot-mark" aria-hidden="true">會費</div>
+    <p class="boot-t">장부를 불러오는 중…</p>
+    <p class="boot-s">잠시만 기다려 주세요</p>
+  </div>
+</div>
+
+<!-- ===== 입장 비밀번호 (회원 공용 · 서버에서 확인) ===== -->
+<div class="gate" id="gateScreen" hidden>
+  <div class="gate-card">
+    <div class="gate-mark" aria-hidden="true">會費</div>
+    <h1 class="gate-title">쎄리자 회비 장부</h1>
+    <p class="gate-sub">모임 회원에게 공유된 <b>입장 비밀번호</b>를 넣어 주세요.</p>
+    <form id="gateForm" novalidate>
+      <label class="f"><span>입장 비밀번호</span>
+        <input type="password" id="gatePass" autocomplete="current-password" spellcheck="false"
+               aria-label="입장 비밀번호" placeholder="입장 비밀번호">
+      </label>
+      <div class="note warn" id="gateErr" hidden></div>
+      <div class="row gate-acts">
+        <button class="btn primary" type="submit" id="gateSubmit">입장</button>
+        <button class="btn ghost" type="button" data-act="login">관리자 로그인</button>
+      </div>
+    </form>
+    <p class="gate-note">한 번 넣으면 이 기기에서는 다시 묻지 않아요. 비밀번호는 모임 관리자에게 받으세요.</p>
+  </div>
+</div>
+
 <div class="app">
 
   <header class="hd">
@@ -177,7 +208,7 @@
       <div class="hero">
         <div class="stamp" aria-hidden="true">會費</div>
         <div class="hk">현재 잔액</div>
-        <div class="hv"><span id="balanceNum">0</span><span class="u">원</span></div>
+        <div class="hv"><span id="balanceNum"></span><span class="u">원</span></div>
         <div class="hs" id="balanceSub"></div>
       </div>
 
@@ -273,7 +304,7 @@
           </div>
 
           <div class="names" id="memberNames"></div>
-          <p class="set-note" id="feeNote">각 회원 옆 <b>개별 회비</b>를 비우면 공통 회비를 따르고, 숫자(예: 10000)를 넣으면 그 회원만 그 금액으로 계산합니다. 0도 넣을 수 있어요. 월별 회비에서 회원을 눌러 <b>면제(미납 아님)</b>를 누르면 그 달은 회비·벌금을 청구하지 않습니다.</p>
+          <p class="set-note" id="feeNote" hidden>각 회원 옆 <b>개별 회비</b>를 비우면 공통 회비를 따르고, 숫자(예: 10000)를 넣으면 그 회원만 그 금액으로 계산합니다. 0도 넣을 수 있어요. 월별 회비에서 회원을 눌러 <b>면제(미납 아님)</b>를 누르면 그 달은 회비·벌금을 청구하지 않습니다.</p>
           <p class="set-note" id="phoneNote" hidden></p>
           <div class="row nadd" id="memAddRow" hidden>
             <button class="btn sm" type="button" id="btnMemAdd" data-act="memadd">+ 인원 추가</button>
@@ -281,6 +312,28 @@
           </div>
           <div class="note warn" id="memDelConfirm" hidden></div>
           <p class="set-note">이름·인원은 여기서 고치면 모든 화면과 함께 보는 사람 화면에 바로 반영됩니다.</p>
+
+          <!-- ===== 입장 비밀번호 (v8 · 회원 공용 · 서버에서 확인) ===== -->
+          <div class="pass-box" id="viewerPassBox" hidden>
+            <div class="rule-h">입장 비밀번호 (회원 공용)</div>
+            <p class="set-note">회원에게 공유하는 <b>하나의 비밀번호</b>예요. 이 비밀번호를 통과해야만 장부(이름·금액)가 브라우저로 내려가고, 바꾸면 예전 비밀번호를 저장한 기기는 자동으로 잠깁니다.</p>
+            <div class="set-grid pass-grid">
+              <label class="f wide"><span>새 입장 비밀번호 (6자 이상)</span>
+                <input type="text" id="inViewerPass" autocomplete="off" spellcheck="false" maxlength="64" placeholder="새 비밀번호"></label>
+            </div>
+            <div class="row" style="margin-top:8px">
+              <button class="btn sm" type="button" id="btnPassSave" data-act="passsave">입장 비밀번호 바꾸기</button>
+              <button class="btn sm ghost" type="button" id="btnPassOff" data-act="passclear">비밀번호 없애기</button>
+              <span class="tgt-note" id="viewerPassNote">바꾸면 이 기기에서도 새 비밀번호로 다시 열어야 해요.</span>
+            </div>
+            <div class="note warn" id="passOffBox" hidden>
+              <p style="margin:0 0 9px">입장 비밀번호를 없애면 <b>주소를 아는 사람은 누구나</b> 장부를 볼 수 있어요 (수정은 여전히 관리자만). 없앨까요?</p>
+              <div class="row">
+                <button class="btn sm danger" type="button" id="btnPassOffOk" data-act="passclearok">비밀번호 없애기</button>
+                <button class="btn sm" type="button" data-act="passclearcancel">취소</button>
+              </div>
+            </div>
+          </div>
           <p class="set-note ro-note" id="setLockNote" hidden>🔒 설정·명단 수정은 관리자 로그인 후에 할 수 있어요. 지금 화면은 보기 전용입니다.</p>
           <div class="data-row">
             <button class="btn sm" type="button" data-act="json">JSON 백업</button>
@@ -515,9 +568,9 @@
 <script src="vendor/supabase-js-2.120.0.js"></script>
 <script src="vendor/exceljs.min.js"></script>
 <script src="config.js"></script>
-<script src="core.js?v=11"></script>
-<script src="store.js?v=11"></script>
-<script src="xlsx.js?v=11"></script>
-<script src="app.js?v=11"></script>
+<script src="core.js?v=12"></script>
+<script src="store.js?v=12"></script>
+<script src="xlsx.js?v=12"></script>
+<script src="app.js?v=12"></script>
 </body>
 </html>
