@@ -1028,6 +1028,12 @@
     text = text.replace(/\r\n?/g, '\n');
     var res = { format: 'line', encoding: opts.encoding || 'utf-8', rows: [], notes: [], skipped: 0, header: null };
 
+    /* 카뱅 문자 알림이면 문자 전용 파서로 (CSV·TSV 는 그대로 아래에서) */
+    if (kakaoSmsLooks(text) && !detectDelimiter(text.split('\n'))) {
+      var sms = parseKakaoSms(text, opts);
+      if (sms.rows.length) return sms;
+    }
+
     var raw = [], lines = text.split('\n');
     for (var i = 0; i < lines.length; i++) {
       var L = lines[i].trim();
@@ -1102,6 +1108,156 @@
 
     if (!res.rows.length) res.notes.push('\uAC70\uB798 \uB0B4\uC5ED\uC744 \uCC3E\uC9C0 \uBABB\uD588\uC5B4\uC694. \uB0A0\uC9DC\uC640 \uAE08\uC561\uC774 \uD568\uAED8 \uC788\uB294 \uAE00\uC744 \uBD99\uC5EC\uB123\uC73C\uC138\uC694.');
     else if (res.skipped) res.notes.push(res.skipped + '\uC904\uC740 \uB0A0\uC9DC \uB098 \uAE08\uC561\uC774 \uC5C6\uC5B4 \uAC74\uB108\uB6C0\uC2B5\uB2C8\uB2E4.');
+    return res;
+  }
+
+  /* ============================================================
+     카카오뱅크 문자(SMS) 알림 → 거래 한 건
+
+       [Web발신][카카오뱅크]김*제(0273)09/28 11:13입금 20,000원 홍길동 잔액 100,000원
+       [Web발신][카카오뱅크]홍*동(2687)12/14 12:30 승인 15,000원 스타벅스 잔액 500,000원
+
+     한 줄로 오기도 하고 여러 줄로 나뉘어 오기도 한다. 두 모양을 모두 읽는다.
+     (0273) 앞에 붙은 김*제 는 계좌주 이름이라 적요에서 뺀다.
+     ============================================================ */
+
+  var SMS_TAGS = /카카오뱅크|카뱅|Web발신|kbank/i;
+
+  function kakaoSmsLooks(input) {
+    var t = String(input === null || input === undefined ? '' : input).trim();
+    if (!t) return false;
+    if (!SMS_TAGS.test(t)) return false;
+    if (!/원/.test(t)) return false;
+    if (!/입금|출금|승인|결제|취소|이체|일시불|지급/.test(t)) return false;
+    /* [Web발신] 표식이 있으면 문자다 */
+    if (/Web발신/i.test(t)) return true;
+    /* 사진에서 읽은 긴 화면 글은 문자로 보지 않는다 (문자는 짧다) */
+    var lines = t.replace(/\r\n?/g, '\n').split('\n').filter(function (x) { return x.trim() !== ''; });
+    if (lines.length > 8 || t.length > 600) return false;
+    /* 은행 문자는 보통 (0273)·(2687) 같은 뒷자리나 '잔액' 을 함께 보낸다 */
+    return /\(\s*[0-9]{3,8}\s*\)/.test(t) || /잔액/.test(t);
+  }
+
+  /* 문자 여러 통이 붙어 있으면 [Web발신] 마다 자른다 (한 통이 여러 줄이어도 붙여 읽는다) */
+  function kakaoSmsChunks(input) {
+    var lines = String(input === null || input === undefined ? '' : input)
+      .replace(/\r\n?/g, '\n').split('\n');
+    var chunks = [], cur = '';
+    for (var i = 0; i < lines.length; i++) {
+      var L = lines[i].trim();
+      if (!L) continue;
+      var starts = /^\[?\s*(Web발신|카카오뱅크|카뱅)/i.test(L) || /Web발신/i.test(L);
+      if (cur && starts && /[0-9][0-9,]*\s*원/.test(cur)) { chunks.push(cur); cur = ''; }
+      cur = cur ? (cur + ' ' + L) : L;
+    }
+    if (cur.trim()) chunks.push(cur);
+    return chunks.filter(function (c) { return /[0-9][0-9,]*\s*원/.test(c); });
+  }
+
+  /* 문자 한 통 → 거래 한 건 (금액·종류를 못 읽으면 null) */
+  function parseKakaoSmsLine(chunk) {
+    var t = String(chunk === null || chunk === undefined ? '' : chunk)
+      .replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!t) return null;
+
+    var tailM = /\(\s*([0-9]{3,8})\s*\)/.exec(t);
+    var tail = tailM ? tailM[1] : '';
+
+    var body = t.replace(/\[[^\]]*\]/g, ' ').replace(/\s+/g, ' ').trim();
+
+    /* 날짜 — 2026/12/14 · 2026-12-14 · 2026.12.14 · 12/14 · 12.14 */
+    var d = null, dm;
+    dm = /([0-9]{4})\s*[-/.]\s*([0-9]{1,2})\s*[-/.]\s*([0-9]{1,2})/.exec(body);
+    if (dm) {
+      var y4 = +dm[1], m4 = +dm[2], d4 = +dm[3];
+      if (m4 >= 1 && m4 <= 12 && d4 >= 1 && d4 <= daysInMonth(y4, m4)) {
+        d = { y: y4, m: m4, d: d4 };
+        body = body.replace(dm[0], ' ');
+      }
+    }
+    if (!d) {
+      dm = /([0-9]{1,2})\s*[-/.]\s*([0-9]{1,2})(?![0-9])/.exec(body);
+      if (dm) {
+        var m2 = +dm[1], d2 = +dm[2];
+        if (m2 >= 1 && m2 <= 12 && d2 >= 1 && d2 <= 31) {
+          d = { y: null, m: m2, d: d2 };
+          body = body.replace(dm[0], ' ');
+        }
+      }
+    }
+
+    /* 시각 */
+    var time = '';
+    var tv = /([0-9]{1,2}):([0-9]{2})(?::[0-9]{2})?/.exec(body);
+    if (tv) {
+      var hh = +tv[1], mi = +tv[2];
+      if (hh <= 23 && mi <= 59) { time = pad2(hh) + ':' + pad2(mi); body = body.replace(tv[0], ' '); }
+    }
+
+    /* 금액 — '잔액 …원' 은 거래 금액이 아니니 먼저 지운다 */
+    var noBal = body.replace(/잔액\s*[0-9,]+\s*원/g, ' ');
+    var am = /([0-9][0-9,]*)\s*원/.exec(noBal);
+    var amount = am ? Math.round(Number(String(am[1]).replace(/,/g, ''))) : null;
+    if (!(amount > 0)) return null;
+
+    /* 종류 */
+    var kind = '', category = '회비', method = '';
+    if (/입금취소/.test(noBal)) { kind = 'out'; category = '기타'; }   /* 들어온 돈이 다시 나감 */
+    else if (/취소/.test(noBal)) { kind = 'in'; category = '환급'; }  /* 승인취소·결제취소 → 돈이 돌아옴 */
+    else if (/입금|받음/.test(noBal)) { kind = 'in'; category = '회비'; }
+    else if (/출금|이체|지급/.test(noBal)) { kind = 'out'; category = '지출'; }
+    else if (/승인|결제|일시불|체크카드/.test(noBal)) { kind = 'out'; category = '지출'; }
+    else return null;
+    if (kind === 'out' && /승인|결제|일시불|체크카드/.test(noBal)) method = '카드';
+    else if (kind === 'out') method = '이체';
+
+    /* 적요 — 남는 이름·가맹점 */
+    var desc = noBal
+      .replace(/[^\s()]*\(\s*[0-9]{3,8}\s*\)/g, ' ')   /* '김*제(0273)' 통째로 */
+      .replace(/[0-9][0-9,]*\s*원/g, ' ')
+      .replace(/[0-9]{1,2}\s*[-/.]\s*[0-9]{1,2}(?![0-9])/g, ' ')
+      .replace(/[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?/g, ' ')
+      .replace(/입금취소|승인취소|결제취소|입금|출금|승인|결제|일시불|체크카드|입출금통장|이체|지급|취소/g, ' ')
+      .replace(/[*#:;,.!?~"'`·ㆍ|/\\_+=<>()[\]{}-]/g, ' ')
+      .replace(/\S*[0-9]\S*/g, ' ')          /* 3333-**-**0273 조각 같은 숫자 토큰 */
+      .replace(/\s+/g, ' ').trim();
+    if (!desc) desc = '카뱅 알림';
+
+    /* 연도 없는 날짜는 오늘 기준 (12월에 온 01/02 는 내년, 1월에 온 12/31 은 작년) */
+    var year = null;
+    if (d) {
+      year = d.y;
+      if (year === null || year === undefined) {
+        var now = new Date();
+        year = now.getFullYear();
+        var nowM = now.getMonth() + 1;
+        if (d.m === 12 && nowM === 1) year -= 1;
+        else if (d.m === 1 && nowM === 12) year += 1;
+      }
+    }
+
+    return {
+      k: 0, raw: t, sms: true, tail: tail,
+      date: d ? (year + '-' + pad2(d.m) + '-' + pad2(d.d)) : '',
+      time: time, desc: desc, amount: amount, dir: kind,
+      category: category, method: method, hasDate: !!d
+    };
+  }
+
+  /* 문자 한 통 이상 → 거래 목록 */
+  function parseKakaoSms(input, opts) {
+    opts = opts || {};
+    var res = { format: 'sms', encoding: opts.encoding || 'utf-8', rows: [], notes: [], skipped: 0, header: null };
+    var chunks = kakaoSmsChunks(input);
+    for (var i = 0; i < chunks.length && res.rows.length < KAKAO_MAX; i++) {
+      var row = parseKakaoSmsLine(chunks[i]);
+      if (!row) { res.skipped++; continue; }
+      row.k = res.rows.length;
+      res.rows.push(row);
+    }
+    if (!res.rows.length) {
+      res.notes.push('카뱅 문자에서 거래를 찾지 못했어요. 입금·출금·승인 금액이 들어 있는 문자를 붙여넣어 주세요.');
+    }
     return res;
   }
 
@@ -1231,10 +1387,11 @@
         var eidx = kakaoMatchMember(r.desc, members);
         var edup = kakaoExpenseDupe(dateIso, amount, opts.expenses) ||
           (useTxn ? kakaoOutDupe(dateIso, amount, opts.txns) : false);
-        var srcMemo = (parsed && parsed.format === 'ocr') ? '카뱅 캐프' : '카뱅 내역';
+        var srcMemo = (parsed && parsed.format === 'ocr') ? '카뱅 캡처'
+          : (parsed && parsed.format === 'sms') ? '카뱅 SMS' : '카뱅 내역';
         var eitem = {
           kind: 'expense', k: items.length, checked: !edup && !seenExp[ekey], date: dateIso,
-          desc: r.desc || '카뱅 출금', amount: amount, method: '계좌이체',
+          desc: r.desc || '카뱅 출금', amount: amount, method: r.method || '계좌이체',
           memo: srcMemo, raw: r.raw, duplicate: edup, sameBatch: !!seenExp[ekey],
           memberIdx: eidx, midx: eidx
         };
@@ -1243,11 +1400,13 @@
         continue;
       }
 
-      var idx = kakaoMatchMember(r.desc, members);
+      /* 환급(카드 취소 등)은 회비로 세지 않는다 → 회원 자동 매칭을 하지 않는다 */
+      var idx = (r.category === '환급') ? null : kakaoMatchMember(r.desc, members);
       var item = {
         kind: 'payment', k: items.length, checked: false, raw: r.raw,
         date: dateIso, time: r.time || '', desc: r.desc || '',
         year: y, month: mo, day: day, amount: amount, memberIdx: idx,
+        category: r.category || '회비',
         expected: 0, diff: 0, mode: 'exact', duplicate: false, beforeStart: false,
         guessed: dir !== 'in', noDate: !r.hasDate
       };
@@ -1305,7 +1464,7 @@
       memberIdx: Math.round(num(item.memberIdx, 0)),
       date: year + '-' + pad2(month) + '-' + pad2(day),
       kind: 'in',
-      category: '회비',
+      category: String(item.category || '회비'),
       description: String(item.desc || '카뱅 입금').slice(0, 60),
       amount: amount,
       source: 'kakao',
@@ -1591,6 +1750,10 @@
     var text = input === null || input === undefined ? '' : String(input);
     var lines = text.replace(/\r\n?/g, '\n').split('\n');
     if (detectDelimiter(lines)) return parseKakaoText(text, opts);
+    if (kakaoSmsLooks(text)) {
+      var sms = parseKakaoSms(text, opts);
+      if (sms.rows.length) return sms;
+    }
     if (kakaoLooksOcr(text)) return parseKakaoOcr(text, opts);
     return parseKakaoText(text, opts);
   }
@@ -1605,6 +1768,10 @@
     ocrLineScan: ocrLineScan,
     ocrFindDate: ocrFindDate,
     parseKakaoOcr: parseKakaoOcr,
+    parseKakaoSms: parseKakaoSms,
+    parseKakaoSmsLine: parseKakaoSmsLine,
+    kakaoSmsLooks: kakaoSmsLooks,
+    kakaoSmsChunks: kakaoSmsChunks,
     parseKakaoAuto: parseKakaoAuto,
     kakaoLooksOcr: kakaoLooksOcr,
     parseKakaoAmount: parseKakaoAmount,

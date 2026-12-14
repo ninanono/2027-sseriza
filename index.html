@@ -15,7 +15,7 @@
 <link rel="manifest" href="manifest.json">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
-<link rel="stylesheet" href="styles.css?v=5">
+<link rel="stylesheet" href="styles.css?v=6">
 </head>
 <body>
 <div class="app">
@@ -100,6 +100,60 @@
         <span class="kakao-note" id="kakaoApplyNote">회비와 똑같으면 자동 계산, 다르면 입금액을 그대로 넣습니다.</span>
       </div>
     </div>
+
+    <!-- 📱 아이폰 문자 자동 입력 (카뱅 SMS → 단축어 → 이 장부) -->
+    <details class="sms-set" id="smsBox">
+      <summary>📱 아이폰 문자 자동 입력 설정</summary>
+      <div class="sms-body">
+        <p class="sms-lead">카뱅 문자(SMS) 알림이 오면 아이폰 단축어가 아래 주소로 바로 보내 장부에 자동으로 넣어요.
+          입금은 회원 회비로, 출금·카드결제는 지출로 들어갑니다.</p>
+        <div class="sms-state" id="smsState">설정을 불러오는 중…</div>
+
+        <div class="sms-rows" id="smsRows" hidden>
+          <div class="sms-row">
+            <span class="sms-k">Endpoint URL</span>
+            <code class="sms-v" id="smsEndpoint">—</code>
+            <button class="btn sm" type="button" data-act="smscopy" data-copy="endpoint">복사</button>
+          </div>
+          <div class="sms-row">
+            <span class="sms-k">apikey</span>
+            <code class="sms-v" id="smsKey">—</code>
+            <button class="btn sm" type="button" data-act="smscopy" data-copy="key">복사</button>
+          </div>
+          <div class="sms-row">
+            <span class="sms-k">token</span>
+            <code class="sms-v" id="smsToken">—</code>
+            <button class="btn sm" type="button" data-act="smscopy" data-copy="token">복사</button>
+          </div>
+          <div class="sms-row">
+            <span class="sms-k">본문(JSON)</span>
+            <code class="sms-v" id="smsBody">—</code>
+            <button class="btn sm" type="button" data-act="smscopy" data-copy="body">복사</button>
+          </div>
+          <div class="sms-row">
+            <span class="sms-k">문자 필터</span>
+            <code class="sms-v" id="smsTails">—</code>
+            <button class="btn sm" type="button" data-act="smscopy" data-copy="tails">복사</button>
+          </div>
+        </div>
+
+        <div class="sms-tails">
+          <label class="f"><span>계좌 뒷자리</span><input type="text" id="smsAcctTail" inputmode="numeric" maxlength="8" autocomplete="off" placeholder="0273"></label>
+          <label class="f"><span>카드 뒷자리</span><input type="text" id="smsCardTail" inputmode="numeric" maxlength="8" autocomplete="off" placeholder="2687"></label>
+          <button class="btn sm" type="button" data-act="smssave">뒷자리 저장</button>
+          <button class="btn sm ghost" type="button" data-act="smsrotate" id="smsRotate">토큰 새로 발급</button>
+        </div>
+
+        <ol class="sms-steps">
+          <li>아이폰 <b>단축어</b> 앱 → <b>자동화</b> → <b>+</b> → <b>메시지</b> (보낸 사람에 <b>카카오뱅크</b>)</li>
+          <li><b>즉시 실행</b>을 켜고, 동작 <b>URL의 콘텐츠 가져오기</b> 추가 → 주소에 <b>Endpoint URL</b></li>
+          <li>방법 <b>POST</b> · 요청 본문 <b>JSON</b> → <b>p_token</b> 에 token, <b>p_message</b> 에 <b>단축어 입력</b>(받은 메시지)을 넣어요</li>
+          <li>헤더에 <b>apikey</b> 와 <b>Content-Type: application/json</b> 를 넣으면 끝 (문자 필터에 <b>0273</b>·<b>2687</b> 이 들어 있는 문자만 반영)</li>
+        </ol>
+        <p class="hint">토큰은 이 화면에만 보여요. 다른 사람과 공유하지 말고, 한 번 흔들렸다면 <b>토큰 새로 발급</b> 후 단축어의 p_token 도 바꿔 주세요.
+          카뱅 알림 문자에 <b>(0273)</b>·<b>(2687)</b> 같은 뒷자리가 보이면 위 값이 맞습니다. 다른 뒷자리로 오거나 보이지 않으면 아래 칸에서 실제 값으로 바꿔 주세요.</p>
+      </div>
+    </details>
   </div>
 
   <main>
@@ -334,9 +388,9 @@
 <script src="vendor/supabase-js-2.120.0.js"></script>
 <script src="vendor/exceljs.min.js"></script>
 <script src="config.js"></script>
-<script src="core.js?v=5"></script>
-<script src="store.js?v=5"></script>
-<script src="xlsx.js?v=5"></script>
-<script src="app.js?v=5"></script>
+<script src="core.js?v=6"></script>
+<script src="store.js?v=6"></script>
+<script src="xlsx.js?v=6"></script>
+<script src="app.js?v=6"></script>
 </body>
 </html>

@@ -7,12 +7,13 @@
 --   3) 화면 아래에 "Success" 가 뜨면 끝. 앱(config.js)에 URL·anon key 만 넣으면 동작합니다.
 --
 --  하는 일
---   · 표 5개 만들기 : 설정 / 명단 8명 / 월별 납부 / 지출 / 개인별 입출금 원장
+--   · 표 6개 만들기 : 설정 / 명단 8명 / 월별 납부 / 지출 / 개인별 입출금 원장 / 문자 자동 입력 설정
 --   · 보안(RLS)    : 읽기는 누구나(비로그인 포함), 쓰기는 로그인한 관리자만
 --   · 실시간       : 바뀐 내용이 접속한 모든 사람 화면에 바로 반영
 --   · 초기값       : 2026년 · 12월 시작 · 회비 20,000원 · 벌금 10,000원 · 회원 1~8
+--   · 문자 자동입력 : 카뱅 문자(SMS)를 받아 장부에 넣는 함수 3개 (계좌 0273 · 카드 2687)
 --
---  ※ 이미 이 파일을 실행한 적이 있으면 관리자가 supabase-migrate-v2.sql 만 따로 실행하면 됩니다.
+--  ※ 이미 이 파일을 실행한 적이 있으면 관리자가 supabase-migrate-v2.sql · supabase-migrate-v3-sms.sql 만 따로 실행하면 됩니다.
 --
 --  관리자 계정은 SQL 이 아니라 대시보드에서 만듭니다. (파일 맨 아래 안내 참고)
 -- ============================================================================
@@ -248,7 +249,360 @@ on conflict (idx) do nothing;
 
 
 -- ============================================================================
---  5. 관리자 계정 만들기 · 회원가입 막기  (SQL 아님 — 대시보드에서)
+--  5. 카카오뱅크 문자(SMS) 자동 입력 — supabase-migrate-v3-sms.sql 과 같은 내용
+--     * 아이폰 단축어가 카뱅 문자를 이 함수로 보내면 장부에 자동으로 들어갑니다.
+--     * 토큰 표는 아무도 직접 읽을 수 없고, 관리자 로그인에서만 토큰을 봅니다.
+-- ============================================================================
+
+create table if not exists public.moim_sms_config (
+  id            int primary key default 1,
+  webhook_token text not null,                       -- 단축어가 함께 보내는 비밀 토큰
+  account_tail  text not null default '0273',        -- 입출금 계좌 뒷자리
+  card_tail     text not null default '2687',        -- 체크카드 뒷자리
+  updated_at    timestamptz not null default now(),
+  check (id = 1)
+);
+
+insert into public.moim_sms_config (id, webhook_token, account_tail, card_tail)
+values (
+  1,
+  replace(gen_random_uuid()::text || gen_random_uuid()::text, '-', ''),
+  '0273',
+  '2687'
+)
+on conflict (id) do nothing;
+
+alter table public.moim_sms_config enable row level security;
+revoke all on public.moim_sms_config from anon, authenticated;
+
+drop policy if exists moim_sms_config_read   on public.moim_sms_config;
+drop policy if exists moim_sms_config_insert on public.moim_sms_config;
+drop policy if exists moim_sms_config_update on public.moim_sms_config;
+drop policy if exists moim_sms_config_delete on public.moim_sms_config;
+
+create or replace function public.get_sms_webhook_info()
+returns table (webhook_token text, account_tail text, card_tail text)
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if auth.role() is distinct from 'authenticated' then
+    raise exception '관리자 로그인이 필요합니다' using errcode = '42501';
+  end if;
+
+  return query
+    select c.webhook_token, c.account_tail, c.card_tail
+      from public.moim_sms_config c
+     where c.id = 1;
+end;
+$$;
+
+revoke all on function public.get_sms_webhook_info() from public;
+grant execute on function public.get_sms_webhook_info() to authenticated;
+
+create or replace function public.update_sms_config(
+  p_account_tail text    default null,
+  p_card_tail    text    default null,
+  p_rotate_token boolean default false
+)
+returns table (webhook_token text, account_tail text, card_tail text)
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_acct text;
+  v_card text;
+begin
+  if auth.role() is distinct from 'authenticated' then
+    raise exception '관리자 로그인이 필요합니다' using errcode = '42501';
+  end if;
+
+  v_acct := nullif(regexp_replace(coalesce(p_account_tail, ''), '[^0-9]', '', 'g'), '');
+  v_card := nullif(regexp_replace(coalesce(p_card_tail, ''), '[^0-9]', '', 'g'), '');
+
+  if v_acct is not null and char_length(v_acct) not between 2 and 8 then
+    raise exception '계좌 뒷자리는 숫자 2~8자리로 넣어 주세요';
+  end if;
+  if v_card is not null and char_length(v_card) not between 2 and 8 then
+    raise exception '카드 뒷자리는 숫자 2~8자리로 넣어 주세요';
+  end if;
+
+  update public.moim_sms_config c
+     set account_tail  = coalesce(v_acct, c.account_tail),
+         card_tail     = coalesce(v_card, c.card_tail),
+         webhook_token = case
+                           when coalesce(p_rotate_token, false)
+                             then replace(gen_random_uuid()::text || gen_random_uuid()::text, '-', '')
+                           else c.webhook_token
+                         end,
+         updated_at    = now()
+   where c.id = 1;
+
+  return query
+    select c.webhook_token, c.account_tail, c.card_tail
+      from public.moim_sms_config c
+     where c.id = 1;
+end;
+$$;
+
+revoke all on function public.update_sms_config(text, text, boolean) from public;
+grant execute on function public.update_sms_config(text, text, boolean) to authenticated;
+
+create or replace function public.ingest_kakao_sms(
+  p_token   text,
+  p_message text,
+  p_sender  text default null
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_cfg      public.moim_sms_config%rowtype;
+  v_msg      text;
+  v_body     text;
+  v_amt1     text;
+  v_amount   bigint;
+  v_kind     text;
+  v_category text;
+  v_method   text;
+  v_desc     text;
+  v_date     date;
+  v_today    date;
+  v_yy       int;
+  v_mm       int;
+  v_dd       int;
+  v_m        text[];
+  v_member   int;
+  v_dup      int;
+  v_sum      bigint;
+  v_max_day  int;
+  v_tx_id    text;
+  v_exp_id   text;
+  v_is_card  boolean;
+begin
+  select * into v_cfg from public.moim_sms_config c where c.id = 1;
+  if not found then
+    return jsonb_build_object('ok', false, 'error', 'not_configured');
+  end if;
+
+  if p_token is null or p_token <> v_cfg.webhook_token then
+    return jsonb_build_object('ok', false, 'error', 'unauthorized');
+  end if;
+
+  v_msg := btrim(coalesce(p_message, ''));
+  if v_msg = '' then
+    return jsonb_build_object('ok', true, 'status', 'ignored', 'reason', 'empty');
+  end if;
+
+  if position(v_cfg.account_tail in v_msg) = 0
+     and position(v_cfg.card_tail in v_msg) = 0 then
+    return jsonb_build_object('ok', true, 'status', 'ignored', 'reason', 'tail_mismatch');
+  end if;
+  v_is_card := position(v_cfg.card_tail in v_msg) > 0;
+
+  v_body := regexp_replace(v_msg, '잔액[[:space:]]*[0-9,]+[[:space:]]*원', ' ', 'g');
+
+  v_m := regexp_match(v_body, '([0-9][0-9,]*)[[:space:]]*원');
+  v_amt1 := case when v_m is null then null else v_m[1] end;
+  if v_amt1 is null then
+    return jsonb_build_object('ok', true, 'status', 'ignored', 'reason', 'no_amount');
+  end if;
+  v_amt1 := replace(v_amt1, ',', '');
+  if v_amt1 !~ '^[0-9]+$' then
+    return jsonb_build_object('ok', true, 'status', 'ignored', 'reason', 'no_amount');
+  end if;
+  v_amount := v_amt1::bigint;
+  if v_amount is null or v_amount <= 0 then
+    return jsonb_build_object('ok', true, 'status', 'ignored', 'reason', 'no_amount');
+  end if;
+
+  v_today := (now() at time zone 'Asia/Seoul')::date;
+  v_yy := null;
+  v_mm := null;
+  v_dd := null;
+
+  v_m := regexp_match(v_body, '([0-9]{4})[-/.]([0-9]{1,2})[-/.]([0-9]{1,2})');
+  if v_m is not null then
+    v_yy := v_m[1]::int;
+    v_mm := v_m[2]::int;
+    v_dd := v_m[3]::int;
+  else
+    v_m := regexp_match(v_body, '([0-9]{1,2})[-/.]([0-9]{1,2})');
+    if v_m is not null then
+      v_mm := v_m[1]::int;
+      v_dd := v_m[2]::int;
+      v_yy := extract(year from v_today)::int;
+      if v_mm = 12 and extract(month from v_today)::int = 1 then
+        v_yy := v_yy - 1;
+      elsif v_mm = 1 and extract(month from v_today)::int = 12 then
+        v_yy := v_yy + 1;
+      end if;
+    end if;
+  end if;
+
+  v_date := null;
+  -- 엉뚱한 연도(예: 9999)가 잡히면 올해로 되돌린다 (표의 year 범위 1900~2200)
+  if v_mm is not null and (v_yy is null or v_yy < 1900 or v_yy > 2200) then
+    v_yy := extract(year from v_today)::int;
+  end if;
+  if v_mm is not null and v_mm between 1 and 12 and v_dd between 1 and 31 then
+    begin
+      v_date := make_date(v_yy, v_mm, v_dd);
+    exception when others then
+      v_date := null;
+    end;
+  end if;
+  if v_date is null then
+    v_date := v_today;
+  end if;
+
+  if v_msg like '%입금취소%' then
+    v_kind := 'out';
+    v_category := '기타';
+  elsif v_msg like '%취소%' then
+    v_kind := 'in';
+    v_category := '환급';
+  elsif v_msg like '%입금%' then
+    v_kind := 'in';
+    v_category := '회비';
+  elsif v_msg like '%출금%' or v_msg like '%이체%' or v_msg like '%지급%' then
+    v_kind := 'out';
+    v_category := '지출';
+  elsif v_msg like '%승인%' or v_msg like '%결제%' or v_msg like '%일시불%' or v_msg like '%체크카드%' then
+    v_kind := 'out';
+    v_category := '지출';
+  else
+    return jsonb_build_object('ok', true, 'status', 'ignored', 'reason', 'unknown_kind');
+  end if;
+
+  v_method := case when v_is_card then '카드' else '이체' end;
+
+  v_desc := v_msg;
+  v_desc := regexp_replace(v_desc, '[^[:space:]()]*\([0-9]{3,8}\)', ' ', 'g');
+  v_desc := regexp_replace(v_desc, '\[[^]]*\]', ' ', 'g');
+  v_desc := regexp_replace(v_desc, '\([0-9]{3,8}\)', ' ', 'g');
+  v_desc := regexp_replace(v_desc, '[0-9]{4}[-/.][0-9]{1,2}[-/.][0-9]{1,2}', ' ', 'g');
+  v_desc := regexp_replace(v_desc, '[0-9]{1,2}[-/.][0-9]{1,2}', ' ', 'g');
+  v_desc := regexp_replace(v_desc, '[0-9]{1,2}:[0-9]{2}(:[0-9]{2})?', ' ', 'g');
+  v_desc := regexp_replace(v_desc, '잔액[[:space:]]*[0-9,]+[[:space:]]*원', ' ', 'g');
+  v_desc := regexp_replace(v_desc, '[0-9][0-9,]*[[:space:]]*원', ' ', 'g');
+  v_desc := regexp_replace(v_desc,
+    '입금취소|승인취소|결제취소|입금|출금|승인|결제|일시불|체크카드|입출금통장|이체|지급|취소', ' ', 'g');
+  v_desc := regexp_replace(v_desc, '[*#:;,.!?~"''·ㆍ|/\\_+=<>()\[\]{}-]', ' ', 'g');
+  v_desc := regexp_replace(v_desc, '[^[:space:]]*[0-9][^[:space:]]*', ' ', 'g');  -- 3333-**-**0273 조각
+  v_desc := btrim(regexp_replace(v_desc, '[[:space:]]+', ' ', 'g'));
+  if v_desc = '' then
+    v_desc := '카뱅 알림';
+  end if;
+
+  v_member := null;
+  if v_kind = 'in' and v_category = '회비' then
+    select m.idx into v_member
+      from public.moim_members m
+     where btrim(m.name) <> ''
+       and position(lower(replace(m.name, ' ', '')) in lower(replace(v_msg, ' ', ''))) > 0
+     order by char_length(replace(m.name, ' ', '')) desc
+     limit 1;
+  end if;
+
+  select count(*) into v_dup
+    from public.moim_transactions t
+   where t.source = 'kakao_sms'
+     and t.tx_date = v_date
+     and t.kind = v_kind
+     and t.amount = v_amount
+     and t.memo = left(v_msg, 2000);
+  if v_dup > 0 then
+    return jsonb_build_object(
+      'ok', true, 'status', 'duplicate', 'kind', v_kind,
+      'amount', v_amount, 'tx_date', v_date, 'description', v_desc
+    );
+  end if;
+
+  v_tx_id := 'sms-' || replace(gen_random_uuid()::text, '-', '');
+  insert into public.moim_transactions
+    (id, year, month, member_idx, tx_date, kind, category, description, amount, source, memo)
+  values (
+    v_tx_id,
+    extract(year from v_date)::int,
+    extract(month from v_date)::int,
+    v_member,
+    v_date,
+    v_kind,
+    v_category,
+    left(v_desc, 60),
+    v_amount,
+    'kakao_sms',
+    left(v_msg, 2000)
+  );
+
+  if v_kind = 'in' and v_member is not null then
+    select coalesce(sum(t.amount), 0), max(extract(day from t.tx_date)::int)
+      into v_sum, v_max_day
+      from public.moim_transactions t
+     where t.year = extract(year from v_date)::int
+       and t.month = extract(month from v_date)::int
+       and t.member_idx = v_member
+       and t.kind = 'in';
+
+    insert into public.moim_payments (year, month, member_idx, pay_day, actual_amount, updated_at)
+    values (
+      extract(year from v_date)::int,
+      extract(month from v_date)::int,
+      v_member,
+      v_max_day,
+      v_sum,
+      now()
+    )
+    on conflict (year, month, member_idx) do update
+      set pay_day       = excluded.pay_day,
+          actual_amount = excluded.actual_amount,
+          updated_at    = now();
+  end if;
+
+  if v_kind = 'out' then
+    v_exp_id := 'exp-sms-' || replace(gen_random_uuid()::text, '-', '');
+    insert into public.moim_expenses (id, spent_on, description, amount, method, memo, member_idx)
+    values (
+      v_exp_id,
+      v_date,
+      left(v_desc, 80),
+      v_amount,
+      v_method,
+      '카뱅 SMS 자동입력',
+      v_member
+    )
+    on conflict (id) do nothing;
+  else
+    v_exp_id := null;
+  end if;
+
+  return jsonb_build_object(
+    'ok', true,
+    'status', 'inserted',
+    'kind', v_kind,
+    'category', v_category,
+    'amount', v_amount,
+    'tx_date', v_date,
+    'description', v_desc,
+    'member_idx', v_member,
+    'method', v_method,
+    'transaction_id', v_tx_id,
+    'expense_id', v_exp_id
+  );
+end;
+$$;
+
+revoke all on function public.ingest_kakao_sms(text, text, text) from public;
+grant execute on function public.ingest_kakao_sms(text, text, text) to anon, authenticated;
+
+
+-- ============================================================================
+--  6. 관리자 계정 만들기 · 회원가입 막기  (SQL 아님 — 대시보드에서)
 --  ---------------------------------------------------------------------------
 --  [관리자 계정 만들기]
 --   Authentication → Users → Add user → Create new user
@@ -281,7 +635,7 @@ on conflict (idx) do nothing;
 
 
 -- ============================================================================
---  6. 확인 — 실행 후 아래 결과가 나오면 정상입니다
+--  7. 확인 — 실행 후 아래 결과가 나오면 정상입니다
 -- ============================================================================
 select
   (select count(*) from public.moim_settings) as settings_rows,
@@ -290,4 +644,10 @@ select
   (select count(*) from public.moim_expenses) as expense_rows,
   (select count(*) from public.moim_transactions) as transaction_rows,
   (select count(*) from pg_policies
-    where schemaname = 'public' and tablename like 'moim\_%') as policy_count;
+    where schemaname = 'public' and tablename like 'moim\_%') as policy_count,
+  (select count(*) from public.moim_sms_config) as sms_config_rows;
+
+-- 문자 자동 입력 토큰 (아이폰 단축어에 넣는 값 — 다른 사람과 공유하지 마세요)
+select c.webhook_token, c.account_tail, c.card_tail
+  from public.moim_sms_config c
+ where c.id = 1;

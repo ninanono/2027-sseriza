@@ -1038,7 +1038,10 @@
     S.admin = admin;
     S.email = email || '';
     if (changed) {
-      if (!admin) { S.openIdx = null; S.expEdit = null; S.delId = null; }
+      if (!admin) {
+        S.openIdx = null; S.expEdit = null; S.delId = null;
+        resetSms();          /* 로그아웃하면 토큰을 화면에서 지운다 */
+      }
       render({ settings: true });
     } else {
       applyLock();
@@ -1470,10 +1473,162 @@
     $('kakaoPanel').scrollIntoView({ behavior: 'smooth', block: 'start' });
     if (S.kakao) renderKakao();
     if (!S.kakao && !S.ocrBusy) setTimeout(function () { $('kakaoText').focus(); }, 120);
+    loadSmsInfo(false);
   }
 
   function closeKakao() {
     $('kakaoPanel').hidden = true;
+  }
+
+  /* ---------------- 📱 아이폰 문자 자동 입력 설정 (카뱅 SMS) ----------------
+     관리자만 토큰을 본다(get_sms_webhook_info). 토큰은 이 화면 밖으로 나가지 않는다. */
+
+  var SMS = { info: null, err: '', busy: false, rotateArmed: false };
+
+  function smsEndpoint() {
+    var url = String((window.MOIM_CONFIG || {}).supabaseUrl || '').replace(/\/+$/, '');
+    return url ? url + '/rest/v1/rpc/ingest_kakao_sms' : '';
+  }
+
+  function smsKey() { return String((window.MOIM_CONFIG || {}).supabaseAnonKey || ''); }
+
+  function smsBodyText(info) {
+    return '{"p_token":"' + (info ? info.token : '') + '","p_message":"<문자 내용>"}';
+  }
+
+  function resetSms() {
+    SMS.info = null;
+    SMS.err = '';
+    SMS.busy = false;
+    SMS.rotateArmed = false;
+    renderSms();
+  }
+
+  function loadSmsInfo(force) {
+    if (!isAdmin() || !DB || DB.mode !== 'remote') { renderSms(); return Promise.resolve(null); }
+    if (SMS.busy) return Promise.resolve(SMS.info);
+    if (SMS.info && !force) { renderSms(); return Promise.resolve(SMS.info); }
+    SMS.busy = true;
+    SMS.err = '';
+    renderSms();
+    return DB.getSmsWebhookInfo().then(function (info) {
+      SMS.info = info;
+      SMS.err = '';
+      return info;
+    }).catch(function (err) {
+      SMS.info = null;
+      SMS.err = (err && err.code === 'sms_missing')
+        ? '문자 자동 입력은 아직 준비되지 않았어요. Supabase → SQL Editor 에서 supabase-migrate-v3-sms.sql 을 한 번 실행하고 새로고침해 주세요.'
+        : ('설정을 불러오지 못했어요 — ' + window.MoimBackend.errText(err));
+      return null;
+    }).then(function (info) {
+      SMS.busy = false;
+      renderSms();
+      return info;
+    });
+  }
+
+  function renderSms() {
+    if (!$('smsBox')) return;
+    var info = SMS.info;
+    if ($('smsRows')) $('smsRows').hidden = !info;
+    if ($('smsState')) {
+      $('smsState').textContent = SMS.busy ? '설정을 불러오는 중…'
+        : SMS.err ? SMS.err
+        : info ? '준비됐어요 — 아래 값을 아이폰 단축어에 넣어 주세요.'
+        : (isAdmin() ? '설정을 불러오는 중…' : '관리자 로그인 후 볼 수 있어요.');
+      $('smsState').classList.toggle('err', !!SMS.err);
+    }
+    if ($('smsEndpoint')) $('smsEndpoint').textContent = smsEndpoint() || '—';
+    if ($('smsKey')) $('smsKey').textContent = smsKey() || '—';
+    if ($('smsToken')) $('smsToken').textContent = info ? info.token : '—';
+    if ($('smsBody')) $('smsBody').textContent = info ? smsBodyText(info) : '—';
+    if ($('smsTails')) {
+      $('smsTails').textContent = info ? (info.accountTail + ' · ' + info.cardTail) : '—';
+    }
+    if ($('smsAcctTail')) {
+      $('smsAcctTail').value = info ? info.accountTail : '';
+      $('smsAcctTail').disabled = !info || !isAdmin();
+    }
+    if ($('smsCardTail')) {
+      $('smsCardTail').value = info ? info.cardTail : '';
+      $('smsCardTail').disabled = !info || !isAdmin();
+    }
+    if ($('smsRotate')) {
+      $('smsRotate').disabled = !info || !isAdmin();
+      $('smsRotate').textContent = SMS.rotateArmed ? '정말 새로 발급 (한 번 더)' : '토큰 새로 발급';
+    }
+  }
+
+  function copyValue(text, msg) {
+    function done(ok) { toast(ok ? msg : '복사하지 못했어요 — 길게 눌러 직접 복사해 주세요'); }
+    function fallback() {
+      var ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.top = '-1000px';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      var ok = false;
+      try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+      document.body.removeChild(ta);
+      done(ok);
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () { done(true); }, fallback);
+    } else fallback();
+  }
+
+  function smsCopy(which) {
+    var info = SMS.info;
+    var text = '', msg = '복사했어요';
+    if (which === 'endpoint') { text = smsEndpoint(); msg = 'Endpoint URL을 복사했어요'; }
+    else if (which === 'key') { text = smsKey(); msg = 'apikey를 복사했어요'; }
+    else if (which === 'token') { text = info ? info.token : ''; msg = 'token을 복사했어요'; }
+    else if (which === 'body') { text = info ? smsBodyText(info) : ''; msg = '본문(JSON)을 복사했어요'; }
+    else if (which === 'tails') { text = info ? (info.accountTail + ' ' + info.cardTail) : ''; msg = '문자 필터를 복사했어요'; }
+    if (!text) { toast('먼저 설정을 불러와 주세요'); return; }
+    copyValue(text, msg);
+  }
+
+  function smsSaveTails() {
+    if (!isAdmin()) { toast('관리자만 바꿀 수 있어요'); return; }
+    var a = String($('smsAcctTail').value || '').replace(/[^0-9]/g, '');
+    var c = String($('smsCardTail').value || '').replace(/[^0-9]/g, '');
+    if (!a || !c) { toast('계좌·카드 뒷자리를 숫자로 넣어 주세요'); return; }
+    $('smsAcctTail').value = a;
+    $('smsCardTail').value = c;
+    DB.updateSmsConfig({ accountTail: a, cardTail: c }).then(function (info) {
+      SMS.info = info;
+      SMS.err = '';
+      renderSms();
+      toast('뒷자리를 저장했어요');
+    }).catch(function (err) {
+      toast(window.MoimBackend.errText(err));
+    });
+  }
+
+  function smsRotate() {
+    if (!isAdmin()) { toast('관리자만 할 수 있어요'); return; }
+    if (!SMS.rotateArmed) {
+      SMS.rotateArmed = true;
+      renderSms();
+      toast('한 번 더 누르면 토큰이 바뀝니다 — 단축어의 p_token 도 새 값으로 바꿔야 해요');
+      return;
+    }
+    SMS.rotateArmed = false;
+    DB.updateSmsConfig({ rotateToken: true }).then(function (info) {
+      SMS.info = info;
+      SMS.err = '';
+      renderSms();
+      toast('새 토큰을 발급했어요 — 단축어에 새 값으로 바꿔 주세요');
+    }).catch(function (err) {
+      SMS.rotateArmed = false;
+      renderSms();
+      toast(window.MoimBackend.errText(err));
+    });
   }
 
   function clearKakao() {
@@ -2129,6 +2284,9 @@
       case 'kakaoParse': kakaoAnalyze(); break;
       case 'kakaoClear': clearKakao(); break;
       case 'kakaoApply': kakaoApply(); break;
+      case 'smscopy': smsCopy(el.dataset.copy); break;
+      case 'smssave': smsSaveTails(); break;
+      case 'smsrotate': smsRotate(); break;
       case 'login': openLogin(); break;
       case 'logout': doLogout(); break;
       case 'loginclose': closeLogin(); break;
@@ -2181,6 +2339,11 @@
       if (files && files.length) ocrImages(files);
     });
     $('kakaoList').addEventListener('change', function (e) { kakaoChange(e.target); });
+    if ($('smsBox')) {
+      $('smsBox').addEventListener('toggle', function () {
+        if ($('smsBox').open) loadSmsInfo(false);
+      });
+    }
 
     $('loginForm').addEventListener('submit', doLogin);
     $('loginModal').addEventListener('click', function (e) {

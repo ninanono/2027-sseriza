@@ -29,6 +29,31 @@
     return false;
   }
 
+  /* 문자 자동 입력 함수(v3)를 아직 안 만들었을 때 */
+  function isMissingFunction(e) {
+    if (!e) return false;
+    var m = String(e.message || e.error_description || e.error || e);
+    var code = String(e.code || e.status || '');
+    if (code === 'PGRST202' || code === '42883') return true;
+    if (/Could not find the function|function .* does not exist/i.test(m)) return true;
+    return false;
+  }
+
+  function smsMissing() {
+    var e = new Error('문자 자동 입력 설정이 아직 없어요. Supabase → SQL Editor 에서 supabase-migrate-v3-sms.sql 을 한 번 실행해 주세요.');
+    e.code = 'sms_missing';
+    return e;
+  }
+
+  function smsRow(row) {
+    if (!row) return null;
+    return {
+      token: String(row.webhook_token == null ? '' : row.webhook_token),
+      accountTail: String(row.account_tail == null ? '' : row.account_tail),
+      cardTail: String(row.card_tail == null ? '' : row.card_tail)
+    };
+  }
+
   function cfg() {
     var c = root.MOIM_CONFIG || {};
     return {
@@ -452,6 +477,44 @@
       });
     }
 
+    /* ---------- 카뱅 문자 자동 입력 설정 (v3) ---------- */
+    function smsFail(e) {
+      if (isMissingFunction(e)) return smsMissing();
+      var out = new Error(errText(e));
+      out.code = e && (e.code || e.status || '');
+      return out;
+    }
+
+    function smsRpc(name, args) {
+      if (!session) return Promise.reject(new Error('관리자 로그인이 필요해요'));
+      if (typeof client.rpc !== 'function') return Promise.reject(smsMissing());
+      var req;
+      try {
+        req = args === undefined ? client.rpc(name) : client.rpc(name, args);
+      } catch (e) {
+        return Promise.reject(smsMissing());
+      }
+      return req.then(function (r) {
+        if (r && r.error) throw smsFail(r.error);
+        var row = Array.isArray(r && r.data) ? r.data[0] : (r && r.data);
+        if (!row) throw smsMissing();
+        return smsRow(row);
+      });
+    }
+
+    function getSmsWebhookInfo() {
+      return smsRpc('get_sms_webhook_info');
+    }
+
+    function updateSmsConfig(patch) {
+      patch = patch || {};
+      return smsRpc('update_sms_config', {
+        p_account_tail: (patch.accountTail === undefined || patch.accountTail === null) ? null : String(patch.accountTail),
+        p_card_tail: (patch.cardTail === undefined || patch.cardTail === null) ? null : String(patch.cardTail),
+        p_rotate_token: !!patch.rotateToken
+      });
+    }
+
     function startAuth() {
       return client.auth.getSession().then(function (r) {
         session = (r && r.data && r.data.session) || null;
@@ -531,6 +594,8 @@
       saveTxnPatch: saveTxnPatch,
       deleteTxn: deleteTxn,
       syncPayment: syncPayment,
+      getSmsWebhookInfo: getSmsWebhookInfo,
+      updateSmsConfig: updateSmsConfig,
       txnsSupported: function () { return txnsSupported; },
       txnsKnown: function () { return txnsKnown; },
       replaceAll: replaceAll,
@@ -593,6 +658,8 @@
       saveTxnPatch: readOnly,
       deleteTxn: readOnly,
       syncPayment: readOnly,
+      getSmsWebhookInfo: function () { return Promise.reject(smsMissing()); },
+      updateSmsConfig: readOnly,
       txnsSupported: function () { return true; },
       txnsKnown: function () { return true; },
       replaceAll: readOnly,
@@ -621,6 +688,7 @@
     create: create,
     errText: errText,
     toState: toState,
-    demoState: demoState
+    demoState: demoState,
+    isMissingFunction: isMissingFunction
   };
 }(typeof globalThis !== 'undefined' ? globalThis : this));
